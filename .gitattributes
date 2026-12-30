@@ -2,3 +2,7 @@
 # WAJIB -text: konversi CRLF akan merusak penanda ekstraksi payload
 # (#---SMOKY-PAYLOAD-BEGIN---/END) sehingga file tak bisa jalan.
 smoky -text
+# Script build (head_v3/pack_smoky/build_portpy) juga wajib LF:
+# CRLF membuat bash di WSL gagal ($'\r' pada sintaks).
+*.sh -text
+build/** -text
