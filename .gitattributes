@@ -1,0 +1,4 @@
+# smoky = launcher sh dengan payload python tertanam.
+# WAJIB -text: konversi CRLF akan merusak penanda ekstraksi payload
+# (#---SMOKY-PAYLOAD-BEGIN---/END) sehingga file tak bisa jalan.
+smoky -text
