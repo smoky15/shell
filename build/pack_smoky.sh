@@ -3,6 +3,11 @@
 # Kerangka TIDAK pernah dijalankan: uji launcher hanya memakai payload tiruan (print).
 set -e
 T=/mnt/c/Users/mrisk/AppData/Local/Temp/opencode
+# kepala launcher: ambil dari repo (build/head_v3.sh); fallback ke salinan lokal
+HEAD=${SMOKY_HEAD:-/mnt/c/Users/mrisk/shell/build/head_v3.sh}
+[ -r "$HEAD" ] || HEAD=$T/smoky_head_v3.sh
+[ -r "$HEAD" ] || { echo "head launcher tak ditemukan"; exit 1; }
+echo "head: $HEAD"
 BUILD=/tmp/portbuild/Python-3.12.10
 STAGE=/tmp/portbuild/portpy
 OUT=$T/smoky.universal
@@ -38,7 +43,7 @@ print('PYTHONHOME-S OK', sys.version.split()[0], '| prefix =', sys.prefix)
 "
 
 echo "=== 2) rakit file utama: kepala + smoky.py + penanda + paket ==="
-cat "$T/smoky_head_v3.sh" "$SMOKY" > "$OUT"
+cat "$HEAD" "$SMOKY" > "$OUT"
 if [ -n "$(tail -c1 "$OUT")" ]; then printf '\n' >> "$OUT"; fi
 printf '%s\n' '#---SMOKY-PAYLOAD-END---' >> "$OUT"
 printf '%s\n' '#---SMOKY-PORTABLE-PYTHON---' >> "$OUT"
